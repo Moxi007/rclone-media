@@ -2,7 +2,10 @@ package vfs
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -287,4 +290,223 @@ func TestRcStats(t *testing.T) {
 	assert.Equal(t, 0, out["metadataCache"].(rc.Params)["files"])
 	assert.Equal(t, 1, out["metadataCache"].(rc.Params)["dirs"])
 	assert.Equal(t, vfs.Opt, out["opt"].(vfscommon.Options))
+}
+
+type dirCacheCall struct {
+	dir    string
+	bypass bool
+}
+
+type flushPathCall struct {
+	dir       string
+	entryType fs.EntryType
+}
+
+type dirCacheMockFs struct {
+	fs.Fs
+	name     string
+	features *fs.Features
+
+	mu              sync.Mutex
+	listCalls       []dirCacheCall
+	dirCacheFlushes int
+	flushPathCalls  []flushPathCall
+}
+
+func newDirCacheMockFs(inner fs.Fs, name string) *dirCacheMockFs {
+	m := &dirCacheMockFs{
+		Fs:   inner,
+		name: name,
+	}
+	feat := *inner.Features()
+	feat.DirCacheFlush = func() {
+		m.mu.Lock()
+		m.dirCacheFlushes++
+		m.mu.Unlock()
+	}
+	feat.ListP = m.ListP
+	feat.ListR = nil
+	m.features = &feat
+	return m
+}
+
+func (m *dirCacheMockFs) Name() string {
+	return m.name
+}
+
+func (m *dirCacheMockFs) Features() *fs.Features {
+	return m.features
+}
+
+func (m *dirCacheMockFs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	m.mu.Lock()
+	m.listCalls = append(m.listCalls, dirCacheCall{dir: dir, bypass: fs.IsDirCacheBypass(ctx)})
+	m.mu.Unlock()
+	return m.Fs.List(ctx, dir)
+}
+
+func (m *dirCacheMockFs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) error {
+	m.mu.Lock()
+	m.listCalls = append(m.listCalls, dirCacheCall{dir: dir, bypass: fs.IsDirCacheBypass(ctx)})
+	m.mu.Unlock()
+	if do := m.Fs.Features().ListP; do != nil {
+		return do(ctx, dir, callback)
+	}
+	entries, err := m.Fs.List(ctx, dir)
+	if err != nil {
+		return err
+	}
+	return callback(entries)
+}
+
+func (m *dirCacheMockFs) FlushDirCachePath(dir string, entryType fs.EntryType) {
+	m.mu.Lock()
+	m.flushPathCalls = append(m.flushPathCalls, flushPathCall{dir: dir, entryType: entryType})
+	m.mu.Unlock()
+}
+
+func (m *dirCacheMockFs) takeListCalls() []dirCacheCall {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := append([]dirCacheCall(nil), m.listCalls...)
+	m.listCalls = nil
+	return out
+}
+
+func (m *dirCacheMockFs) takeFlushes() (int, []flushPathCall) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := m.dirCacheFlushes
+	m.dirCacheFlushes = 0
+	out := append([]flushPathCall(nil), m.flushPathCalls...)
+	m.flushPathCalls = nil
+	return n, out
+}
+
+var _ fs.DirCachePathFlusher = (*dirCacheMockFs)(nil)
+
+func TestRcRefreshPropagatesBypassToNestedDirs(t *testing.T) {
+	if *fstest.RemoteName != "" {
+		t.Skip("Skipping test on non local remote")
+	}
+	r := fstest.NewRun(t)
+	rootDir := r.Fremote.Root()
+	require.NoError(t, os.MkdirAll(filepath.Join(rootDir, "a", "b", "c"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(rootDir, "a", "b", "c", "movie.mkv"), []byte("data"), 0o644))
+
+	mock := newDirCacheMockFs(r.Fremote, "mockRefreshBypass")
+	opt := vfscommon.Opt
+	opt.DirCacheTime = fs.Duration(time.Hour)
+	v := New(context.Background(), mock, &opt)
+	t.Cleanup(v.Shutdown)
+
+	// Warm VFS in-memory cache via normal reads (must NOT carry bypass).
+	_, err := v.Stat("a/b")
+	require.NoError(t, err)
+	warmCalls := mock.takeListCalls()
+	require.NotEmpty(t, warmCalls)
+	for _, c := range warmCalls {
+		assert.False(t, c.bypass, "normal Stat must not set DirCacheBypass on dir=%q", c.dir)
+	}
+
+	refreshCall := rc.Calls.Get("vfs/refresh")
+	require.NotNil(t, refreshCall)
+
+	// Targeted nested refresh dir=a/b must bypass VFS TTL on every ancestor
+	// segment ("" -> "a" -> "a/b") and propagate bypass to backend listings.
+	out, err := refreshCall.Fn(context.Background(), rc.Params{
+		"fs":  fs.ConfigString(mock),
+		"dir": "a/b",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, rc.Params{"result": map[string]string{"a/b": "OK"}}, out)
+
+	nestedCalls := mock.takeListCalls()
+	require.NotEmpty(t, nestedCalls)
+	seen := map[string]bool{}
+	for _, c := range nestedCalls {
+		assert.True(t, c.bypass, "vfs/refresh dir=a/b must set DirCacheBypass on dir=%q", c.dir)
+		seen[c.dir] = true
+	}
+	assert.True(t, seen[""], "expected root re-read during nested vfs/refresh")
+	assert.True(t, seen["a"], "expected parent 'a' re-read during nested vfs/refresh")
+	assert.True(t, seen["a/b"], "expected target 'a/b' re-read during nested vfs/refresh")
+
+	// Recursive refresh must also propagate bypass through walk.NewDirTree.
+	out, err = refreshCall.Fn(context.Background(), rc.Params{
+		"fs":        fs.ConfigString(mock),
+		"dir":       "a",
+		"recursive": "true",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, rc.Params{"result": map[string]string{"a": "OK"}}, out)
+
+	recCalls := mock.takeListCalls()
+	require.NotEmpty(t, recCalls)
+	seenRec := map[string]bool{}
+	for _, c := range recCalls {
+		assert.True(t, c.bypass, "recursive vfs/refresh must set DirCacheBypass on dir=%q", c.dir)
+		seenRec[c.dir] = true
+	}
+	assert.True(t, seenRec["a"])
+	assert.True(t, seenRec["a/b"])
+	assert.True(t, seenRec["a/b/c"])
+}
+
+func TestRcForgetAndFlushDirCacheForwardToBackend(t *testing.T) {
+	if *fstest.RemoteName != "" {
+		t.Skip("Skipping test on non local remote")
+	}
+	r := fstest.NewRun(t)
+	mock := newDirCacheMockFs(r.Fremote, "mockForgetForward")
+	v := New(context.Background(), mock, nil)
+	t.Cleanup(v.Shutdown)
+
+	forgetCall := rc.Calls.Get("vfs/forget")
+	require.NotNil(t, forgetCall)
+
+	// Full forget forwards to DirCacheFlush.
+	_, err := forgetCall.Fn(context.Background(), rc.Params{
+		"fs": fs.ConfigString(mock),
+	})
+	require.NoError(t, err)
+	flushes, pathCalls := mock.takeFlushes()
+	assert.Equal(t, 1, flushes)
+	assert.Empty(t, pathCalls)
+
+	// Root-level file forget must normalize path.Dir("top.mkv") == "." to "".
+	_, err = forgetCall.Fn(context.Background(), rc.Params{
+		"fs":   fs.ConfigString(mock),
+		"file": "top.mkv",
+	})
+	require.NoError(t, err)
+	flushes, pathCalls = mock.takeFlushes()
+	assert.Equal(t, 0, flushes)
+	assert.Equal(t, []flushPathCall{{dir: "", entryType: fs.EntryObject}}, pathCalls)
+
+	// Nested file forget passes parent directory with EntryObject.
+	_, err = forgetCall.Fn(context.Background(), rc.Params{
+		"fs":   fs.ConfigString(mock),
+		"file": "/a/b/movie.mkv",
+	})
+	require.NoError(t, err)
+	flushes, pathCalls = mock.takeFlushes()
+	assert.Equal(t, 0, flushes)
+	assert.Equal(t, []flushPathCall{{dir: "a/b", entryType: fs.EntryObject}}, pathCalls)
+
+	// Directory forget passes normalized dir path with EntryDirectory.
+	_, err = forgetCall.Fn(context.Background(), rc.Params{
+		"fs":  fs.ConfigString(mock),
+		"dir": "/a/b/",
+	})
+	require.NoError(t, err)
+	flushes, pathCalls = mock.takeFlushes()
+	assert.Equal(t, 0, flushes)
+	assert.Equal(t, []flushPathCall{{dir: "a/b", entryType: fs.EntryDirectory}}, pathCalls)
+
+	// VFS.FlushDirCache (e.g. SIGHUP) also invokes backend DirCacheFlush.
+	v.FlushDirCache()
+	flushes, pathCalls = mock.takeFlushes()
+	assert.Equal(t, 1, flushes)
+	assert.Empty(t, pathCalls)
 }

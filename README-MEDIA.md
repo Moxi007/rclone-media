@@ -1,6 +1,6 @@
 # rclone-media
 
-基于上游 `rclone v1.76.1` 的最小侵入式 Fork，面向 Emby / MoviePilot 媒体栈场景，仅包含 2 个独立隔离的增强模块，未改动 `vfs/` 内核。
+基于上游 `rclone v1.76.1` 的最小侵入式 Fork，面向 Emby / MoviePilot 媒体栈场景，包含 3 个增强模块（P0 VFS 内嵌 HTTP、P1 Drive 原生多账号写入池、P2 Shared Drive 持久化目录缓存与增量回放）。
 
 ## 新增模块
 
@@ -100,6 +100,42 @@ rclone rc --rc-addr 127.0.0.1:5572 drive/writepool/reload remotes=gd,gd2,gd3
 
 ---
 
+### 3. Google Shared Drive 持久化目录缓存与 `startPageToken` 增量回放（`backend/drive` + 跨层微钩子）
+
+针对大媒体库重启挂载后目录树全量冷启动慢、重复消耗 `Files.List` API 配额的问题，在 `backend/drive` 实现按 `folderID` 索引的持久化目录快照，并辅以最小跨层钩子（`fs` / `vfs` / `combine` / `mountlib`）保障 `vfs/refresh`、`vfs/forget`、`SIGHUP` 与优雅停机语义完全一致：
+
+- **重启零全量扫描**：启动时原子加载 zstd + gob + SHA-256 校验的快照文件，先用单一 `changes.list` 消费器按 `startPageToken` 同步回放离线期间所有增量变更并灌入 `lib/dircache`，再对外开放缓存命中；之后首访任意已缓存目录（`ListP` / `FindLeaf` / `NewObject`）0 次 `Files.List` 毫秒响应。
+- **单一消费器与强一致性**：合并启动回放与持续 `ChangeNotify` 轮询为单一 `changes.list` 消费器，支持共享同一 store 的多 `*Fs` 实例广播通知与 `dircache` 失效、每目录世代守卫（防并发 `ListP` 与变更竞态回写脏列表）、全部本地写/删/改/移路径精准失效、以及运行中 `400/410` 过期 `pageToken` 自动重置恢复。
+- **安全回退边界**：仅对 Shared Drive（`team_drive`）常规 Blob/目录启用；含 Shortcut（含指向常规文件的快捷方式）或 Google Doc 的目录按单目录自动回退直连；快照损坏、版本/配置指纹变化、超出最大离线时长自动丢弃重建；跨 remote 复用同一快照路径时自动降级为普通模式而不阻断启动。
+- **跨层语义一致**：`vfs/refresh`（含深层 `dir=a/b` 与 `recursive=true`）透传 `fs.WithDirCacheBypass(ctx)` 强制直连最新目录并绕过过期 `dircache`；`vfs/forget`（含根目录 `file=` 与 `combine` 透传）精准失效对应父目录或子树；`mountlib` 停机严格按 `stopVFSHTTP -> UnmountFn -> VFS.Shutdown -> Fs.Shutdown` 顺序排空并原子落盘。
+
+#### `rclone.conf` 配置示例（`[gd]` 下追加）
+
+```ini
+[gd]
+# ... 已有 drive / write_pool 配置 ...
+# 留空或设为 off 禁用持久化目录缓存
+dir_cache_persist_path = /var/lib/rclone/drive-dircache-gd.zst
+dir_cache_persist_interval = 5m
+dir_cache_persist_max_age = 168h
+dir_cache_persist_max_entries = 500000
+```
+
+#### RC 控制命令（不含任何凭据）
+
+```bash
+# 查看持久化目录缓存状态（命中率、缓存目录/条目数、回放统计、上次落盘时间）
+rclone rc --rc-addr 127.0.0.1:5572 drive/dircache/status
+
+# 立即原子落盘快照
+rclone rc --rc-addr 127.0.0.1:5572 drive/dircache/save
+
+# 清空内存缓存并删除磁盘快照文件（重新缓存新目录前不再自动写出空快照）
+rclone rc --rc-addr 127.0.0.1:5572 drive/dircache/clear
+```
+
+---
+
 ## 编译与上游同步
 
 ### 编译带版本后缀的 Linux 二进制
@@ -113,12 +149,12 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build \
 ### 运行测试
 
 ```bash
-go test -race -count=1 ./cmd/mountlib/... ./backend/drive/...
+go test -race -count=1 ./fs ./vfs/... ./backend/combine/... ./cmd/mountlib/... ./backend/drive/...
 ```
 
 ### 同步上游新版（Rebase）
 
-两个模块分别隔离在 `cmd/mountlib/` 与 `backend/drive/`，升级上游版本时直接 rebase 即可：
+新增逻辑主要隔离在 `cmd/mountlib/vfshttp/` 与 `backend/drive/`，跨层微钩子仅涉及 `fs/`、`vfs/`、`backend/combine/`、`cmd/mountlib/` 数十行，升级上游版本时直接 rebase 即可：
 
 ```bash
 git fetch upstream --tags

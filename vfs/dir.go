@@ -1,6 +1,7 @@
 package vfs
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -526,15 +527,25 @@ func (d *Dir) DelVirtual(leaf string) {
 
 // read the directory and sets d.items - must be called with the lock held
 func (d *Dir) _readDir() error {
+	return d._readDirWithCtx(d.vfs.ctx)
+}
+
+// _readDirWithCtx reads the directory using ctx and updates d.items.
+// When fs.IsDirCacheBypass(ctx) is set, the directory is always re-read even if
+// the in-memory VFS listing is still within DirCacheTime.
+// Must be called with d.mu held.
+func (d *Dir) _readDirWithCtx(ctx context.Context) error {
 	when := time.Now()
-	if age, stale := d._age(when); stale {
-		if age != 0 {
-			fs.Debugf(d.path, "Re-reading directory (%v old)", age)
+	if !fs.IsDirCacheBypass(ctx) {
+		if age, stale := d._age(when); stale {
+			if age != 0 {
+				fs.Debugf(d.path, "Re-reading directory (%v old)", age)
+			}
+		} else {
+			return nil
 		}
-	} else {
-		return nil
 	}
-	entries, err := list.DirSorted(d.vfs.ctx, d.f, false, d.path)
+	entries, err := list.DirSorted(ctx, d.f, false, d.path)
 	if err == fs.ErrorDirNotFound {
 		// We treat directory not found as empty because we
 		// create directories on the fly
@@ -789,12 +800,16 @@ func (d *Dir) _readDirFromEntries(entries fs.DirEntries, dirTree dirtree.DirTree
 
 // readDirTree forces a refresh of the complete directory tree
 func (d *Dir) readDirTree() error {
+	return d.readDirTreeWithCtx(fs.WithDirCacheBypass(d.vfs.ctx))
+}
+
+func (d *Dir) readDirTreeWithCtx(ctx context.Context) error {
 	d.mu.RLock()
 	f, path := d.f, d.path
 	d.mu.RUnlock()
 	when := time.Now()
 	fs.Debugf(path, "Reading directory tree")
-	dt, err := walk.NewDirTree(d.vfs.ctx, f, path, false, -1)
+	dt, err := walk.NewDirTree(ctx, f, path, false, -1)
 	if err != nil {
 		return err
 	}
@@ -813,10 +828,14 @@ func (d *Dir) readDirTree() error {
 
 // readDir forces a refresh of the directory
 func (d *Dir) readDir() error {
+	return d.readDirWithCtx(fs.WithDirCacheBypass(d.vfs.ctx))
+}
+
+func (d *Dir) readDirWithCtx(ctx context.Context) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.read = time.Time{}
-	return d._readDir()
+	return d._readDirWithCtx(ctx)
 }
 
 // jsonErrorf formats the string according to a format specifier and
@@ -870,8 +889,12 @@ func (d *Dir) statMetadata(leaf, baseLeaf string) (metaNode Node, err error) {
 // returns a custom error if directory on a case-insensitive file system
 // contains files with names that differ only by case.
 func (d *Dir) stat(leaf string) (Node, error) {
+	return d.statWithCtx(d.vfs.ctx, leaf)
+}
+
+func (d *Dir) statWithCtx(ctx context.Context, leaf string) (Node, error) {
 	d.mu.Lock()
-	err := d._readDir()
+	err := d._readDirWithCtx(ctx)
 	if err != nil {
 		d.mu.Unlock()
 		return nil, err

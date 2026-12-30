@@ -455,6 +455,9 @@ func (vfs *VFS) CleanUp() error {
 // FlushDirCache empties the directory cache
 func (vfs *VFS) FlushDirCache() {
 	vfs.root.ForgetAll()
+	if do := vfs.f.Features().DirCacheFlush; do != nil {
+		do()
+	}
 }
 
 // countInUse returns the number of files open for write and the

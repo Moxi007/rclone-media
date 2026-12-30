@@ -2,6 +2,7 @@ package mountlib_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -295,4 +296,189 @@ func TestMountVFSHTTPUnmountInterruptsActiveStream(t *testing.T) {
 	assert.Less(t, time.Since(start), 4*time.Second)
 	assert.Zero(t, mnt.VFSHTTP.Stats().ActiveStreams)
 	assert.Equal(t, initialActive, vfs.ActiveCount())
+}
+
+type shutdownTrackingFs struct {
+	fs.Fs
+	features *fs.Features
+}
+
+func newShutdownTrackingFs(inner fs.Fs, onShutdown func(context.Context)) *shutdownTrackingFs {
+	wrapped := &shutdownTrackingFs{Fs: inner}
+	feat := *inner.Features()
+	origShutdown := feat.Shutdown
+	feat.Shutdown = func(ctx context.Context) error {
+		onShutdown(ctx)
+		if origShutdown != nil {
+			return origShutdown(ctx)
+		}
+		return nil
+	}
+	wrapped.features = &feat
+	return wrapped
+}
+
+func (s *shutdownTrackingFs) Features() *fs.Features {
+	return s.features
+}
+
+func TestMountBackendShutdownOrdering(t *testing.T) {
+	t.Run("unmount runs backend shutdown once after VFS", func(t *testing.T) {
+		baseFs, _ := newTestLocalFs(t)
+		initialActive := vfs.ActiveCount()
+		var mu sync.Mutex
+		var events []string
+		var vfsActiveAtBackendShutdown int
+		var backendShutdownCalls int
+
+		f := newShutdownTrackingFs(baseFs, func(ctx context.Context) {
+			mu.Lock()
+			events = append(events, "backend.Shutdown")
+			backendShutdownCalls++
+			vfsActiveAtBackendShutdown = vfs.ActiveCount()
+			mu.Unlock()
+		})
+
+		mountOpt := testVFSHTTPMountOptions("127.0.0.1:0")
+		vfsOpt := testVFSHTTPVFSOptions()
+		errChan := make(chan error)
+		mountFn := func(VFS *vfs.VFS, mountpoint string, opt *mountlib.Options) (<-chan error, func() error, string, error) {
+			return errChan, func() error {
+				mu.Lock()
+				events = append(events, "unmountFn")
+				mu.Unlock()
+				return nil
+			}, mountpoint, nil
+		}
+
+		mnt := mountlib.NewMountPoint(mountFn, t.TempDir(), f, &mountOpt, &vfsOpt)
+		_, err := mnt.Mount()
+		require.NoError(t, err)
+
+		require.NoError(t, mnt.Unmount())
+		// Second Unmount must be idempotent: neither UnmountFn nor backend Shutdown runs again.
+		require.NoError(t, mnt.Unmount())
+
+		mu.Lock()
+		assert.Equal(t, []string{"unmountFn", "backend.Shutdown"}, events)
+		assert.Equal(t, 1, backendShutdownCalls)
+		assert.Equal(t, initialActive, vfsActiveAtBackendShutdown, "VFS must be shut down before backend.Shutdown")
+		mu.Unlock()
+	})
+
+	t.Run("repeated unmount returns cached unmount error without re-running UnmountFn", func(t *testing.T) {
+		baseFs, _ := newTestLocalFs(t)
+		var unmountCalls int
+		wantErr := errors.New("unmount failed")
+		mountOpt := testVFSHTTPMountOptions("")
+		vfsOpt := testVFSHTTPVFSOptions()
+		errChan := make(chan error)
+		mountFn := func(VFS *vfs.VFS, mountpoint string, opt *mountlib.Options) (<-chan error, func() error, string, error) {
+			return errChan, func() error {
+				unmountCalls++
+				return wantErr
+			}, mountpoint, nil
+		}
+
+		mnt := mountlib.NewMountPoint(mountFn, t.TempDir(), baseFs, &mountOpt, &vfsOpt)
+		_, err := mnt.Mount()
+		require.NoError(t, err)
+		assert.ErrorIs(t, mnt.Unmount(), wantErr)
+		assert.ErrorIs(t, mnt.Unmount(), wantErr)
+		assert.Equal(t, 1, unmountCalls)
+	})
+
+	t.Run("mount failure runs backend shutdown once after VFS", func(t *testing.T) {
+		baseFs, _ := newTestLocalFs(t)
+		initialActive := vfs.ActiveCount()
+		var mu sync.Mutex
+		var backendShutdownCalls int
+		var vfsActiveAtBackendShutdown int
+
+		f := newShutdownTrackingFs(baseFs, func(ctx context.Context) {
+			mu.Lock()
+			backendShutdownCalls++
+			vfsActiveAtBackendShutdown = vfs.ActiveCount()
+			mu.Unlock()
+		})
+
+		mountOpt := testVFSHTTPMountOptions("")
+		vfsOpt := testVFSHTTPVFSOptions()
+		mountFn := func(VFS *vfs.VFS, mountpoint string, opt *mountlib.Options) (<-chan error, func() error, string, error) {
+			return nil, nil, "", errors.New("boom")
+		}
+
+		mnt := mountlib.NewMountPoint(mountFn, t.TempDir(), f, &mountOpt, &vfsOpt)
+		_, err := mnt.Mount()
+		require.Error(t, err)
+
+		mu.Lock()
+		assert.Equal(t, 1, backendShutdownCalls)
+		assert.Equal(t, initialActive, vfsActiveAtBackendShutdown)
+		mu.Unlock()
+	})
+
+	t.Run("vfshttp failure runs backend shutdown once", func(t *testing.T) {
+		baseFs, _ := newTestLocalFs(t)
+		initialActive := vfs.ActiveCount()
+		var mu sync.Mutex
+		var backendShutdownCalls int
+		var vfsActiveAtBackendShutdown int
+
+		f := newShutdownTrackingFs(baseFs, func(ctx context.Context) {
+			mu.Lock()
+			backendShutdownCalls++
+			vfsActiveAtBackendShutdown = vfs.ActiveCount()
+			mu.Unlock()
+		})
+
+		mountOpt := testVFSHTTPMountOptions("0.0.0.0:0")
+		vfsOpt := testVFSHTTPVFSOptions()
+		errChan := make(chan error)
+		mountFn := func(VFS *vfs.VFS, mountpoint string, opt *mountlib.Options) (<-chan error, func() error, string, error) {
+			return errChan, func() error { return nil }, mountpoint, nil
+		}
+
+		mnt := mountlib.NewMountPoint(mountFn, t.TempDir(), f, &mountOpt, &vfsOpt)
+		_, err := mnt.Mount()
+		require.Error(t, err)
+
+		mu.Lock()
+		assert.Equal(t, 1, backendShutdownCalls)
+		assert.Equal(t, initialActive, vfsActiveAtBackendShutdown)
+		mu.Unlock()
+	})
+
+	t.Run("wait runs backend shutdown once after VFS", func(t *testing.T) {
+		baseFs, _ := newTestLocalFs(t)
+		initialActive := vfs.ActiveCount()
+		var mu sync.Mutex
+		var backendShutdownCalls int
+		var vfsActiveAtBackendShutdown int
+
+		f := newShutdownTrackingFs(baseFs, func(ctx context.Context) {
+			mu.Lock()
+			backendShutdownCalls++
+			vfsActiveAtBackendShutdown = vfs.ActiveCount()
+			mu.Unlock()
+		})
+
+		mountOpt := testVFSHTTPMountOptions("127.0.0.1:0")
+		vfsOpt := testVFSHTTPVFSOptions()
+		errChan := make(chan error, 1)
+		errChan <- nil
+		mountFn := func(VFS *vfs.VFS, mountpoint string, opt *mountlib.Options) (<-chan error, func() error, string, error) {
+			return errChan, func() error { return nil }, mountpoint, nil
+		}
+
+		mnt := mountlib.NewMountPoint(mountFn, t.TempDir(), f, &mountOpt, &vfsOpt)
+		_, err := mnt.Mount()
+		require.NoError(t, err)
+		require.NoError(t, mnt.Wait())
+
+		mu.Lock()
+		assert.Equal(t, 1, backendShutdownCalls)
+		assert.Equal(t, initialActive, vfsActiveAtBackendShutdown)
+		mu.Unlock()
+	})
 }

@@ -276,20 +276,25 @@ type (
 
 // MountPoint represents a mount with options and runtime state
 type MountPoint struct {
-	Ctx             context.Context
-	MountPoint      string
-	MountedOn       time.Time
-	MountOpt        Options
-	VFSOpt          vfscommon.Options
-	Fs              fs.Fs
-	VFS             *vfs.VFS
-	MountFn         MountFn
-	UnmountFn       UnmountFn
-	ErrChan         <-chan error
-	VFSHTTP         *vfshttp.Server
-	vfsShutdownOnce sync.Once
-	vfsHTTPStopOnce sync.Once
+	Ctx                 context.Context
+	MountPoint          string
+	MountedOn           time.Time
+	MountOpt            Options
+	VFSOpt              vfscommon.Options
+	Fs                  fs.Fs
+	VFS                 *vfs.VFS
+	MountFn             MountFn
+	UnmountFn           UnmountFn
+	ErrChan             <-chan error
+	VFSHTTP             *vfshttp.Server
+	vfsShutdownOnce     sync.Once
+	vfsHTTPStopOnce     sync.Once
+	backendShutdownOnce sync.Once
+	unmountFnOnce       sync.Once
+	unmountErr          error
 }
+
+const backendShutdownTimeout = 5 * time.Second
 
 // shutdownVFS shuts down the VFS instance exactly once
 func (m *MountPoint) shutdownVFS() {
@@ -298,6 +303,29 @@ func (m *MountPoint) shutdownVFS() {
 			m.VFS.Shutdown()
 		}
 	})
+}
+
+// shutdownBackend invokes the underlying backend's Shutdown feature exactly once
+// after VFS has stopped using it.
+func (m *MountPoint) shutdownBackend() {
+	m.backendShutdownOnce.Do(func() {
+		if m.Fs == nil {
+			return
+		}
+		if do := m.Fs.Features().Shutdown; do != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), backendShutdownTimeout)
+			defer cancel()
+			if err := do(ctx); err != nil {
+				fs.Errorf(m.MountPoint, "Failed to shut down backend: %v", err)
+			}
+		}
+	})
+}
+
+// finalizeShutdown tears down VFS and then the underlying backend in strict order.
+func (m *MountPoint) finalizeShutdown() {
+	m.shutdownVFS()
+	m.shutdownBackend()
 }
 
 // stopVFSHTTP stops the embedded VFS HTTP server exactly once
@@ -524,7 +552,7 @@ func (m *MountPoint) Mount() (mountDaemon *os.Process, err error) {
 	var actualMountpoint string
 	m.ErrChan, m.UnmountFn, actualMountpoint, err = m.MountFn(m.VFS, m.MountPoint, &m.MountOpt)
 	if err != nil {
-		m.shutdownVFS()
+		m.finalizeShutdown()
 		if len(os.Args) > 0 && strings.HasPrefix(os.Args[0], "/snap/") {
 			return nil, fmt.Errorf("mounting is not supported when running from snap")
 		}
@@ -552,7 +580,7 @@ func (m *MountPoint) Wait() error {
 	finalise := func() {
 		finaliseOnce.Do(func() {
 			m.stopVFSHTTP()
-			defer m.shutdownVFS()
+			defer m.finalizeShutdown()
 			// Unmount only if directory was mounted by rclone, e.g. don't unmount autofs hooks.
 			if err := CheckMountReady(m.MountPoint); err != nil {
 				fs.Debugf(m.MountPoint, "Unmounted externally. Just exit now.")
@@ -581,9 +609,12 @@ func (m *MountPoint) Wait() error {
 // Unmount the specified mountpoint
 func (m *MountPoint) Unmount() (err error) {
 	m.stopVFSHTTP()
-	defer m.shutdownVFS()
+	defer m.finalizeShutdown()
 	if m.UnmountFn != nil {
-		return m.UnmountFn()
+		m.unmountFnOnce.Do(func() {
+			m.unmountErr = m.UnmountFn()
+		})
+		return m.unmountErr
 	}
 	return nil
 }

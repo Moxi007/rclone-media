@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	gopath "path"
 	"strconv"
 	"strings"
 	"time"
@@ -87,13 +88,17 @@ func rcRefresh(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 	if err != nil {
 		return nil, err
 	}
-	getDir := func(path string) (*Dir, error) {
-		path = strings.Trim(path, "/")
-		segments := strings.Split(path, "/")
+	refreshCtx := fs.WithDirCacheBypass(vfs.ctx)
+	getDir := func(refreshCtx context.Context, dirPath string) (*Dir, error) {
+		dirPath = fs.NormalizeDirCachePath(dirPath)
+		if dirPath == "" {
+			return root, nil
+		}
+		segments := strings.Split(dirPath, "/")
 		var node Node = root
 		for _, s := range segments {
 			if dir, ok := node.(*Dir); ok {
-				node, err = dir.stat(s)
+				node, err = dir.statWithCtx(refreshCtx, s)
 				if err != nil {
 					return nil, err
 				}
@@ -125,9 +130,9 @@ func rcRefresh(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 	result := map[string]string{}
 	if len(in) == 0 {
 		if recursive {
-			err = root.readDirTree()
+			err = root.readDirTreeWithCtx(refreshCtx)
 		} else {
-			err = root.readDir()
+			err = root.readDirWithCtx(refreshCtx)
 		}
 		if err != nil {
 			result[""] = err.Error()
@@ -141,14 +146,14 @@ func rcRefresh(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 				return out, fmt.Errorf("value must be string %q=%v", k, v)
 			}
 			if strings.HasPrefix(k, "dir") {
-				dir, err := getDir(path)
+				dir, err := getDir(refreshCtx, path)
 				if err != nil {
 					result[path] = err.Error()
 				} else {
 					if recursive {
-						err = dir.readDirTree()
+						err = dir.readDirTreeWithCtx(refreshCtx)
 					} else {
-						err = dir.readDir()
+						err = dir.readDirWithCtx(refreshCtx)
 					}
 					if err != nil {
 						result[path] = err.Error()
@@ -205,21 +210,32 @@ func rcForget(ctx context.Context, in rc.Params) (out rc.Params, err error) {
 	forgotten := []string{}
 	if len(in) == 0 {
 		root.ForgetAll()
+		if do := vfs.f.Features().DirCacheFlush; do != nil {
+			do()
+		}
 	} else {
+		pathFlusher, _ := vfs.f.(fs.DirCachePathFlusher)
 		for k, v := range in {
-			path, ok := v.(string)
+			p, ok := v.(string)
 			if !ok {
 				return out, fmt.Errorf("value must be string %q=%v", k, v)
 			}
-			path = strings.Trim(path, "/")
+			p = strings.Trim(p, "/")
 			if strings.HasPrefix(k, "file") {
-				root.ForgetPath(path, fs.EntryObject)
+				root.ForgetPath(p, fs.EntryObject)
+				if pathFlusher != nil {
+					parent := fs.NormalizeDirCachePath(gopath.Dir(p))
+					pathFlusher.FlushDirCachePath(parent, fs.EntryObject)
+				}
 			} else if strings.HasPrefix(k, "dir") {
-				root.ForgetPath(path, fs.EntryDirectory)
+				root.ForgetPath(p, fs.EntryDirectory)
+				if pathFlusher != nil {
+					pathFlusher.FlushDirCachePath(fs.NormalizeDirCachePath(p), fs.EntryDirectory)
+				}
 			} else {
 				return out, fmt.Errorf("unknown key %q", k)
 			}
-			forgotten = append(forgotten, path)
+			forgotten = append(forgotten, p)
 		}
 	}
 	out = rc.Params{

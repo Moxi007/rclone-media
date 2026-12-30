@@ -675,6 +675,39 @@ func (f *Fs) DirCacheFlush() {
 	})
 }
 
+// FlushDirCachePath forwards targeted directory cache invalidation to the
+// matching upstream backend.
+func (f *Fs) FlushDirCachePath(dir string, entryType fs.EntryType) {
+	dir = fs.NormalizeDirCachePath(dir)
+	if u, uRemote, err := f.findUpstream(dir); err == nil {
+		uRemote = fs.NormalizeDirCachePath(uRemote)
+		if flusher, ok := u.f.(fs.DirCachePathFlusher); ok {
+			flusher.FlushDirCachePath(uRemote, entryType)
+		} else if uRemote == "" && entryType == fs.EntryDirectory {
+			if do := u.f.Features().DirCacheFlush; do != nil {
+				do()
+			}
+		}
+		return
+	}
+	if entryType != fs.EntryDirectory {
+		return
+	}
+	absDir := join(f.root, dir)
+	if absDir == "" {
+		f.DirCacheFlush()
+		return
+	}
+	prefix := absDir + "/"
+	for _, u := range f.upstreams {
+		if u.dir == absDir || strings.HasPrefix(u.dir, prefix) {
+			if do := u.f.Features().DirCacheFlush; do != nil {
+				do()
+			}
+		}
+	}
+}
+
 func (f *Fs) put(ctx context.Context, in io.Reader, src fs.ObjectInfo, stream bool, options ...fs.OpenOption) (fs.Object, error) {
 	srcPath := src.Remote()
 	u, uRemote, err := f.findUpstream(srcPath)
@@ -1175,23 +1208,24 @@ func (o *Object) SetTier(tier string) error {
 
 // Check the interfaces are satisfied
 var (
-	_ fs.Fs              = (*Fs)(nil)
-	_ fs.Purger          = (*Fs)(nil)
-	_ fs.PutStreamer     = (*Fs)(nil)
-	_ fs.Copier          = (*Fs)(nil)
-	_ fs.Mover           = (*Fs)(nil)
-	_ fs.DirMover        = (*Fs)(nil)
-	_ fs.DirCacheFlusher = (*Fs)(nil)
-	_ fs.ChangeNotifier  = (*Fs)(nil)
-	_ fs.Abouter         = (*Fs)(nil)
-	_ fs.ListRer         = (*Fs)(nil)
-	_ fs.Shutdowner      = (*Fs)(nil)
-	_ fs.PublicLinker    = (*Fs)(nil)
-	_ fs.PutUncheckeder  = (*Fs)(nil)
-	_ fs.MergeDirser     = (*Fs)(nil)
-	_ fs.DirSetModTimer  = (*Fs)(nil)
-	_ fs.MkdirMetadataer = (*Fs)(nil)
-	_ fs.CleanUpper      = (*Fs)(nil)
-	_ fs.OpenWriterAter  = (*Fs)(nil)
-	_ fs.FullObject      = (*Object)(nil)
+	_ fs.Fs                  = (*Fs)(nil)
+	_ fs.Purger              = (*Fs)(nil)
+	_ fs.PutStreamer         = (*Fs)(nil)
+	_ fs.Copier              = (*Fs)(nil)
+	_ fs.Mover               = (*Fs)(nil)
+	_ fs.DirMover            = (*Fs)(nil)
+	_ fs.DirCacheFlusher     = (*Fs)(nil)
+	_ fs.DirCachePathFlusher = (*Fs)(nil)
+	_ fs.ChangeNotifier      = (*Fs)(nil)
+	_ fs.Abouter             = (*Fs)(nil)
+	_ fs.ListRer             = (*Fs)(nil)
+	_ fs.Shutdowner          = (*Fs)(nil)
+	_ fs.PublicLinker        = (*Fs)(nil)
+	_ fs.PutUncheckeder      = (*Fs)(nil)
+	_ fs.MergeDirser         = (*Fs)(nil)
+	_ fs.DirSetModTimer      = (*Fs)(nil)
+	_ fs.MkdirMetadataer     = (*Fs)(nil)
+	_ fs.CleanUpper          = (*Fs)(nil)
+	_ fs.OpenWriterAter      = (*Fs)(nil)
+	_ fs.FullObject          = (*Object)(nil)
 )

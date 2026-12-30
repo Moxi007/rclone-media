@@ -855,6 +855,31 @@ Leave blank for the default under the rclone cache directory, or set to
 "off" to disable persistence.
 `,
 			Advanced: true,
+		}, {
+			Name:    "dir_cache_persist_path",
+			Default: "",
+			Help: `Path for the persistent Shared Drive directory cache snapshot (.zst).
+
+When set on a Shared Drive (team_drive) remote, complete raw directory listings
+and the Drive startPageToken are persisted to disk and incrementally replayed
+on startup via changes.list. Leave blank or set to "off" to disable.
+`,
+			Advanced: true,
+		}, {
+			Name:     "dir_cache_persist_interval",
+			Default:  fs.Duration(defaultDirStorePersistInterval),
+			Help:     "Periodic save interval for the persistent directory cache when dirty (0 disables periodic saves).",
+			Advanced: true,
+		}, {
+			Name:     "dir_cache_persist_max_age",
+			Default:  fs.Duration(defaultDirStorePersistMaxAge),
+			Help:     "Maximum offline age of a persisted directory cache snapshot before it is discarded on startup.",
+			Advanced: true,
+		}, {
+			Name:     "dir_cache_persist_max_entries",
+			Default:  defaultDirStoreMaxEntries,
+			Help:     "Maximum number of directory entries retained in the persistent directory cache.",
+			Advanced: true,
 		}}...),
 	})
 
@@ -925,6 +950,10 @@ type Options struct {
 	WritePoolProbeInterval    fs.Duration          `config:"write_pool_probe_interval"`
 	WritePoolRateLimitRetries int                  `config:"write_pool_rate_limit_retries"`
 	WritePoolLedgerPath       string               `config:"write_pool_ledger_path"`
+	DirCachePersistPath       string               `config:"dir_cache_persist_path"`
+	DirCachePersistInterval   fs.Duration          `config:"dir_cache_persist_interval"`
+	DirCachePersistMaxAge     fs.Duration          `config:"dir_cache_persist_max_age"`
+	DirCachePersistMaxEntries int                  `config:"dir_cache_persist_max_entries"`
 }
 
 // Fs represents a remote drive server
@@ -942,6 +971,7 @@ type Fs struct {
 	lastQuery        string             // Last query string to check in unit tests
 	pacer            *fs.Pacer          // To pace the API calls
 	writePool        *writePool         // optional multi-account upload write pool
+	dirStore         *driveDirStore     // optional persistent Shared Drive directory cache
 	uploadBaseURL    string             // override upload endpoint (tests only)
 	exportExtensions []string           // preferred extensions to download docs
 	importMimeTypes  []string           // MIME types to convert to docs
@@ -1097,6 +1127,10 @@ func (f *Fs) getRootID(ctx context.Context) (string, error) {
 //
 // Search params: https://developers.google.com/drive/search-parameters
 func (f *Fs) list(ctx context.Context, dirIDs []string, title string, directoriesOnly, filesOnly, trashedOnly, includeAll bool, fn listFn) (found bool, err error) {
+	return f.listObserved(ctx, dirIDs, title, directoriesOnly, filesOnly, trashedOnly, includeAll, nil, fn)
+}
+
+func (f *Fs) listObserved(ctx context.Context, dirIDs []string, title string, directoriesOnly, filesOnly, trashedOnly, includeAll bool, onRawShortcut func(), fn listFn) (found bool, err error) {
 	var query []string
 	if !includeAll {
 		q := "trashed=" + strconv.FormatBool(trashedOnly)
@@ -1231,6 +1265,9 @@ OUTER:
 		for _, item := range files.Files {
 			item.Name = f.opt.Enc.ToStandardName(item.Name)
 			if isShortcut(item) {
+				if onRawShortcut != nil {
+					onRawShortcut()
+				}
 				// ignore shortcuts if directed
 				if f.opt.SkipShortcuts {
 					continue
@@ -1619,6 +1656,9 @@ func NewFs(ctx context.Context, name, path string, m configmap.Mapper) (retFs fs
 		return f, fs.ErrorIsFile
 	}
 	// fmt.Printf("Root id %s", f.dirCache.RootID())
+	if err := f.initDirStore(ctx); err != nil {
+		return nil, err
+	}
 	return f, nil
 }
 
@@ -1845,6 +1885,16 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 func (f *Fs) FindLeaf(ctx context.Context, pathID, leaf string) (pathIDOut string, found bool, err error) {
 	// Find the leaf in pathID
 	pathID = actualID(pathID)
+	if f.dirStore != nil && !fs.IsDirCacheBypass(ctx) {
+		if entries, ok := f.dirStore.getDir(pathID); ok {
+			for _, ce := range entries {
+				if ce.MimeType == driveFolderType && ce.Name == leaf {
+					return ce.ID, true, nil
+				}
+			}
+			return "", false, nil
+		}
+	}
 	found, err = f.list(ctx, []string{pathID}, leaf, true, false, f.opt.TrashedOnly, false, func(item *drive.File) bool {
 		if !f.opt.SkipGdocs {
 			_, exportName, _, isDocument := f.findExportFormat(ctx, item)
@@ -1891,6 +1941,7 @@ func (f *Fs) createDir(ctx context.Context, pathID, leaf string, metadata fs.Met
 	if err != nil {
 		return nil, err
 	}
+	f.invalidateDirStoreIDs(pathID)
 	if updateMetadata != nil {
 		err = updateMetadata(ctx, info)
 		if err != nil {
@@ -2115,14 +2166,67 @@ func (f *Fs) List(ctx context.Context, dir string) (entries fs.DirEntries, err e
 func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) error {
 	list := list.NewHelper(callback)
 	entriesAdded := 0
-	directoryID, err := f.dirCache.FindDir(ctx, dir, false)
+	bypass := fs.IsDirCacheBypass(ctx)
+	var directoryID string
+	var err error
+	if f.dirStore != nil && bypass {
+		f.dirStore.bypasses.Add(1)
+		directoryID, err = f.resolveDirLive(ctx, dir)
+	} else {
+		directoryID, err = f.dirCache.FindDir(ctx, dir, false)
+	}
 	if err != nil {
 		return err
 	}
 	directoryID = actualID(directoryID)
 
+	if f.dirStore != nil && !bypass {
+		if cached, ok := f.dirStore.getDir(directoryID); ok {
+			for _, ce := range cached {
+				entry, err := f.itemToDirEntry(ctx, path.Join(dir, ce.Name), fromCachedDriveFile(ce))
+				if err != nil {
+					return err
+				}
+				if entry != nil {
+					if err = list.Add(entry); err != nil {
+						return err
+					}
+					entriesAdded++
+				}
+			}
+			return list.Flush()
+		}
+	}
+
+	var (
+		gGen      uint64
+		dGen      uint64
+		canStore  bool
+		cacheable bool
+		collected []cachedDriveFile
+		onRaw     func()
+	)
+	if f.dirStore != nil {
+		gGen, dGen, canStore = f.dirStore.beginDirList(directoryID)
+		if canStore {
+			defer f.dirStore.endDirList(directoryID)
+			cacheable = true
+			onRaw = func() {
+				cacheable = false
+			}
+		}
+	}
+
 	var iErr error
-	_, err = f.list(ctx, []string{directoryID}, "", false, false, f.opt.TrashedOnly, false, func(item *drive.File) bool {
+	_, err = f.listObserved(ctx, []string{directoryID}, "", false, false, f.opt.TrashedOnly, false, onRaw, func(item *drive.File) bool {
+		if cacheable {
+			if !isDriveItemCacheable(item, false) {
+				cacheable = false
+				collected = nil
+			} else {
+				collected = append(collected, toCachedDriveFile(item))
+			}
+		}
 		entry, err := f.itemToDirEntry(ctx, path.Join(dir, item.Name), item)
 		if err != nil {
 			iErr = err
@@ -2151,6 +2255,9 @@ func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) e
 		if err != nil {
 			return err
 		}
+	}
+	if canStore {
+		f.dirStore.putDir(directoryID, gGen, dGen, collected, cacheable)
 	}
 	return list.Flush()
 }
@@ -2716,6 +2823,12 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 			return retry(ctx, err)
 		})
 		err = f.completeWriteLease(lease, remote, info, size, err)
+		if info != nil || err == nil {
+			f.invalidateDirStoreIDs(createInfo.Parents...)
+			if info != nil && len(info.Parents) > 0 {
+				f.invalidateDirStoreIDs(info.Parents...)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -2723,6 +2836,12 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 		// Upload the file in chunks
 		info, err = f.uploadWithTarget(ctx, target, in, size, srcMimeType, "", remote, createInfo)
 		err = f.completeWriteLease(lease, remote, info, size, err)
+		if info != nil || err == nil {
+			f.invalidateDirStoreIDs(createInfo.Parents...)
+			if info != nil && len(info.Parents) > 0 {
+				f.invalidateDirStoreIDs(info.Parents...)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -2779,12 +2898,17 @@ func (f *Fs) MergeDirs(ctx context.Context, dirs []fs.Directory) error {
 			if err != nil {
 				return fmt.Errorf("MergeDirs move failed on %q in %v: %w", info.Name, srcDir, err)
 			}
+			f.invalidateDirStoreIDs(srcDir.ID(), dstDir.ID())
 		}
 		// rmdir (into trash) the now empty source directory
 		fs.Infof(srcDir, "removing empty directory")
+		srcParentID := f.dirStoreParentForPath(srcDir.Remote())
 		err = f.delete(ctx, srcDir.ID(), true)
 		if err != nil {
 			return fmt.Errorf("MergeDirs move failed to rmdir %q: %w", srcDir, err)
+		}
+		if f.dirStore != nil {
+			f.dirStore.invalidateSubtree(srcDir.ID(), []string{srcDir.Remote()}, srcParentID)
 		}
 	}
 	return nil
@@ -2816,7 +2940,14 @@ func (f *Fs) MkdirMetadata(ctx context.Context, dir string, metadata fs.Metadata
 		info, err = f.createDir(ctx, parentID, leaf, metadata)
 	} else if err == nil {
 		// Directory exists and needs updating
+		parentID := f.dirStoreParentForPath(dir)
 		info, err = f.updateDir(ctx, dirID, metadata)
+		if err == nil && len(metadata) > 0 {
+			f.invalidateDirStoreIDs(parentID)
+			if info != nil && len(info.Parents) > 0 {
+				f.invalidateDirStoreIDs(info.Parents...)
+			}
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -2881,9 +3012,18 @@ func (f *Fs) purgeCheck(ctx context.Context, dir string, check bool) error {
 		return err
 	}
 	directoryID, shortcutID := splitID(directoryID)
+	parentID := f.dirStoreParentForPath(dir)
 	// if directory is a shortcut remove it regardless
 	if shortcutID != "" {
-		return f.delete(ctx, shortcutID, f.opt.UseTrash)
+		err = f.delete(ctx, shortcutID, f.opt.UseTrash)
+		if err == nil {
+			if f.dirStore != nil {
+				f.dirStore.invalidateSubtree(directoryID, []string{dir}, parentID)
+			} else {
+				f.dirCache.FlushDir(dir)
+			}
+		}
+		return err
 	}
 	trashedFiles := false
 	if check {
@@ -2919,7 +3059,11 @@ func (f *Fs) purgeCheck(ctx context.Context, dir string, check bool) error {
 	} else if check {
 		return errors.New("can't purge root directory")
 	}
-	f.dirCache.FlushDir(dir)
+	if f.dirStore != nil {
+		f.dirStore.invalidateSubtree(directoryID, []string{dir}, parentID)
+	} else {
+		f.dirCache.FlushDir(dir)
+	}
 	if err != nil {
 		return err
 	}
@@ -3025,6 +3169,10 @@ func (f *Fs) Copy(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	})
 	if err != nil {
 		return nil, err
+	}
+	f.invalidateDirStoreIDs(createInfo.Parents...)
+	if info != nil && len(info.Parents) > 0 {
+		f.invalidateDirStoreIDs(info.Parents...)
 	}
 	newObject, err := f.newObjectWithInfo(ctx, remote, info)
 	if err != nil {
@@ -3233,6 +3381,7 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	if err != nil {
 		return nil, err
 	}
+	dstParentIDs := append([]string(nil), dstInfo.Parents...)
 	dstParents := strings.Join(dstInfo.Parents, ",")
 	dstInfo.Parents = nil
 
@@ -3255,6 +3404,13 @@ func (f *Fs) Move(ctx context.Context, src fs.Object, remote string) (fs.Object,
 	})
 	if err != nil {
 		return nil, err
+	}
+	srcAllParents := append([]string{srcParentID}, srcObj.parents...)
+	srcObj.fs.invalidateDirStoreIDs(srcAllParents...)
+	f.invalidateDirStoreIDs(dstParentIDs...)
+	f.invalidateDirStoreIDs(srcAllParents...)
+	if info != nil && len(info.Parents) > 0 {
+		f.invalidateDirStoreIDs(info.Parents...)
 	}
 
 	// Finalise metadata
@@ -3342,7 +3498,20 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 	if err != nil {
 		return err
 	}
-	srcFs.dirCache.FlushDir(srcRemote)
+	if srcFs.dirStore != nil {
+		srcFs.dirStore.invalidateSubtree(actualID(srcID), []string{srcRemote}, srcDirectoryID, dstDirectoryID)
+	} else {
+		srcFs.dirCache.FlushDir(srcRemote)
+	}
+	if f.dirStore != nil {
+		if f.dirStore == srcFs.dirStore {
+			f.dirStore.broadcastFlushDir(dstRemote)
+		} else {
+			f.dirStore.invalidateSubtree(actualID(srcID), []string{dstRemote}, dstDirectoryID, srcDirectoryID)
+		}
+	} else {
+		f.dirCache.FlushDir(dstRemote)
+	}
 	return nil
 }
 
@@ -3354,10 +3523,21 @@ func (f *Fs) DirMove(ctx context.Context, src fs.Fs, srcRemote, dstRemote string
 // Close the returned channel to stop being notified.
 func (f *Fs) ChangeNotify(ctx context.Context, notifyFunc func(string, fs.EntryType), pollIntervalChan <-chan time.Duration) {
 	go func() {
-		// get the StartPageToken early so all changes from now on get processed
-		startPageToken, err := f.changeNotifyStartPageToken(ctx)
-		if err != nil {
-			fs.Infof(f, "Failed to get StartPageToken: %s", err)
+		// When the persistent directory cache is active, it owns the single
+		// startPageToken and changes.list consumer and fans out notifications
+		// to every subscribed Fs instance.
+		var startPageToken string
+		var err error
+		var notifySubID uint64
+		if f.dirStore != nil {
+			notifySubID = f.dirStore.registerNotify(notifyFunc)
+			defer f.dirStore.unregisterNotify(notifySubID)
+		} else {
+			// get the StartPageToken early so all changes from now on get processed
+			startPageToken, err = f.changeNotifyStartPageToken(ctx)
+			if err != nil {
+				fs.Infof(f, "Failed to get StartPageToken: %s", err)
+			}
 		}
 		var ticker *time.Ticker
 		var tickerC <-chan time.Time
@@ -3379,6 +3559,13 @@ func (f *Fs) ChangeNotify(ctx context.Context, notifyFunc func(string, fs.EntryT
 					tickerC = ticker.C
 				}
 			case <-tickerC:
+				if f.dirStore != nil {
+					fs.Debugf(f, "Checking for changes on remote")
+					if _, err = f.dirStore.pollChanges(ctx, f, notifyFunc); err != nil {
+						fs.Infof(f, "Change notify listener failure: %s", err)
+					}
+					continue
+				}
 				if startPageToken == "" {
 					startPageToken, err = f.changeNotifyStartPageToken(ctx)
 					if err != nil {
@@ -3502,6 +3689,10 @@ func (f *Fs) changeNotifyRunner(ctx context.Context, notifyFunc func(string, fs.
 // DirCacheFlush resets the directory cache - used in testing as an
 // optional interface
 func (f *Fs) DirCacheFlush() {
+	if f.dirStore != nil {
+		_ = f.dirStore.resetAll(false)
+		return
+	}
 	f.dirCache.ResetRoot()
 }
 
@@ -3638,6 +3829,7 @@ func (f *Fs) makeShortcut(ctx context.Context, srcPath string, dstFs *Fs, dstPat
 	if err != nil {
 		return nil, fmt.Errorf("shortcut creation failed: %w", err)
 	}
+	dstFs.invalidateDirStoreIDs(createInfo.Parents...)
 	if isDir {
 		return nil, nil
 	}
@@ -3704,6 +3896,7 @@ func (f *Fs) unTrash(ctx context.Context, dir string, directoryID string, recurs
 				fs.Errorf(remote, "%v", err)
 			} else {
 				r.Untrashed++
+				f.invalidateDirStoreIDs(directoryID)
 			}
 		}
 		if recurse && item.MimeType == "application/vnd.google-apps.folder" {
@@ -3860,6 +4053,8 @@ func (f *Fs) rescue(ctx context.Context, dirID string, delete bool) (err error) 
 			})
 			if err != nil {
 				fs.Errorf(item.Name, "Failed to rescue orphan %q: %v", item.Id, err)
+			} else {
+				f.invalidateDirStoreIDs(dirID)
 			}
 		}
 	})
@@ -4359,6 +4554,18 @@ func (f *Fs) getRemoteInfoWithExport(ctx context.Context, remote string) (
 	}
 	directoryID = actualID(directoryID)
 
+	if f.dirStore != nil && !fs.IsDirCacheBypass(ctx) {
+		if entries, ok := f.dirStore.getDir(directoryID); ok {
+			for _, ce := range entries {
+				if ce.Name == leaf {
+					info = fromCachedDriveFile(ce)
+					return info, "", "", "", false, nil
+				}
+			}
+			return nil, "", "", "", false, fs.ErrorObjectNotFound
+		}
+	}
+
 	found, err := f.list(ctx, []string{directoryID}, leaf, false, false, f.opt.TrashedOnly, false, func(item *drive.File) bool {
 		if !f.opt.SkipGdocs {
 			extension, exportName, exportMimeType, isDocument = f.findExportFormat(ctx, item)
@@ -4419,6 +4626,11 @@ func (o *baseObject) SetModTime(ctx context.Context, modTime time.Time) error {
 	}
 	// Update info from read data
 	o.modifiedDate = info.ModifiedTime
+	parents := o.fs.dirStoreParentsForObject(o)
+	if len(info.Parents) > 0 {
+		parents = append(parents, info.Parents...)
+	}
+	o.fs.invalidateDirStoreIDs(parents...)
 	return nil
 }
 
@@ -4658,11 +4870,25 @@ func (o *baseObject) updateWithLease(ctx context.Context, target *writeTarget, l
 			return retry(ctx, err)
 		})
 		err = o.fs.completeWriteLease(lease, o.remote, info, size, err)
+		if info != nil || err == nil {
+			parents := o.fs.dirStoreParentsForObject(o)
+			if info != nil && len(info.Parents) > 0 {
+				parents = append(parents, info.Parents...)
+			}
+			o.fs.invalidateDirStoreIDs(parents...)
+		}
 		return info, err
 	}
 	// Upload the file in chunks
 	info, err = o.fs.uploadWithTarget(ctx, target, in, size, uploadMimeType, o.id, o.remote, updateInfo)
 	err = o.fs.completeWriteLease(lease, o.remote, info, size, err)
+	if info != nil || err == nil {
+		parents := o.fs.dirStoreParentsForObject(o)
+		if info != nil && len(info.Parents) > 0 {
+			parents = append(parents, info.Parents...)
+		}
+		o.fs.invalidateDirStoreIDs(parents...)
+	}
 	return info, err
 }
 
@@ -4782,7 +5008,12 @@ func (o *baseObject) Remove(ctx context.Context) error {
 	if len(o.parents) > 1 {
 		return errors.New("can't delete safely - has multiple parents")
 	}
-	return o.fs.delete(ctx, shortcutID(o.id), o.fs.opt.UseTrash)
+	parents := o.fs.dirStoreParentsForObject(o)
+	err := o.fs.delete(ctx, shortcutID(o.id), o.fs.opt.UseTrash)
+	if err == nil {
+		o.fs.invalidateDirStoreIDs(parents...)
+	}
+	return err
 }
 
 // MimeType of an Object if known, "" otherwise
@@ -4897,39 +5128,41 @@ Type=Link
 
 // Check the interfaces are satisfied
 var (
-	_ fs.Fs              = (*Fs)(nil)
-	_ fs.Purger          = (*Fs)(nil)
-	_ fs.CleanUpper      = (*Fs)(nil)
-	_ fs.PutStreamer     = (*Fs)(nil)
-	_ fs.Copier          = (*Fs)(nil)
-	_ fs.Mover           = (*Fs)(nil)
-	_ fs.DirMover        = (*Fs)(nil)
-	_ fs.Commander       = (*Fs)(nil)
-	_ fs.DirCacheFlusher = (*Fs)(nil)
-	_ fs.ChangeNotifier  = (*Fs)(nil)
-	_ fs.PutUncheckeder  = (*Fs)(nil)
-	_ fs.PublicLinker    = (*Fs)(nil)
-	_ fs.ListRer         = (*Fs)(nil)
-	_ fs.ListPer         = (*Fs)(nil)
-	_ fs.MergeDirser     = (*Fs)(nil)
-	_ fs.DirSetModTimer  = (*Fs)(nil)
-	_ fs.MkdirMetadataer = (*Fs)(nil)
-	_ fs.Abouter         = (*Fs)(nil)
-	_ fs.Object          = (*Object)(nil)
-	_ fs.MimeTyper       = (*Object)(nil)
-	_ fs.IDer            = (*Object)(nil)
-	_ fs.ParentIDer      = (*Object)(nil)
-	_ fs.Metadataer      = (*Object)(nil)
-	_ fs.Object          = (*documentObject)(nil)
-	_ fs.MimeTyper       = (*documentObject)(nil)
-	_ fs.IDer            = (*documentObject)(nil)
-	_ fs.ParentIDer      = (*documentObject)(nil)
-	_ fs.Object          = (*linkObject)(nil)
-	_ fs.MimeTyper       = (*linkObject)(nil)
-	_ fs.IDer            = (*linkObject)(nil)
-	_ fs.ParentIDer      = (*linkObject)(nil)
-	_ fs.Directory       = (*Directory)(nil)
-	_ fs.SetModTimer     = (*Directory)(nil)
-	_ fs.SetMetadataer   = (*Directory)(nil)
-	_ fs.ParentIDer      = (*Directory)(nil)
+	_ fs.Fs                  = (*Fs)(nil)
+	_ fs.Purger              = (*Fs)(nil)
+	_ fs.CleanUpper          = (*Fs)(nil)
+	_ fs.PutStreamer         = (*Fs)(nil)
+	_ fs.Copier              = (*Fs)(nil)
+	_ fs.Mover               = (*Fs)(nil)
+	_ fs.DirMover            = (*Fs)(nil)
+	_ fs.Commander           = (*Fs)(nil)
+	_ fs.DirCacheFlusher     = (*Fs)(nil)
+	_ fs.DirCachePathFlusher = (*Fs)(nil)
+	_ fs.Shutdowner          = (*Fs)(nil)
+	_ fs.ChangeNotifier      = (*Fs)(nil)
+	_ fs.PutUncheckeder      = (*Fs)(nil)
+	_ fs.PublicLinker        = (*Fs)(nil)
+	_ fs.ListRer             = (*Fs)(nil)
+	_ fs.ListPer             = (*Fs)(nil)
+	_ fs.MergeDirser         = (*Fs)(nil)
+	_ fs.DirSetModTimer      = (*Fs)(nil)
+	_ fs.MkdirMetadataer     = (*Fs)(nil)
+	_ fs.Abouter             = (*Fs)(nil)
+	_ fs.Object              = (*Object)(nil)
+	_ fs.MimeTyper           = (*Object)(nil)
+	_ fs.IDer                = (*Object)(nil)
+	_ fs.ParentIDer          = (*Object)(nil)
+	_ fs.Metadataer          = (*Object)(nil)
+	_ fs.Object              = (*documentObject)(nil)
+	_ fs.MimeTyper           = (*documentObject)(nil)
+	_ fs.IDer                = (*documentObject)(nil)
+	_ fs.ParentIDer          = (*documentObject)(nil)
+	_ fs.Object              = (*linkObject)(nil)
+	_ fs.MimeTyper           = (*linkObject)(nil)
+	_ fs.IDer                = (*linkObject)(nil)
+	_ fs.ParentIDer          = (*linkObject)(nil)
+	_ fs.Directory           = (*Directory)(nil)
+	_ fs.SetModTimer         = (*Directory)(nil)
+	_ fs.SetMetadataer       = (*Directory)(nil)
+	_ fs.ParentIDer          = (*Directory)(nil)
 )
