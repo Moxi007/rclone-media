@@ -786,6 +786,75 @@ See: https://developers.google.com/workspace/drive/api/guides/limited-expansive-
 				Value: "true",
 				Help:  "Get GCP IAM credentials from the environment (env vars or IAM).",
 			}},
+		}, {
+			Name:    "write_pool_remotes",
+			Default: "",
+			Help: `Comma separated list of drive remote names in this config file to use as an upload write pool.
+
+All remotes must point at the same Shared Drive (team_drive) as the primary
+remote. Reads, listings, deletes and moves always use the primary remote;
+only file uploads are distributed across the write pool.
+
+Leave blank to disable the write pool.
+`,
+			Advanced: true,
+		}, {
+			Name:     "write_pool_strategy",
+			Default:  writePoolStrategyLeastUsed,
+			Help:     "Write pool scheduling strategy: \"least_used\" or \"fill_then_next\".",
+			Advanced: true,
+			Examples: []fs.OptionExample{{
+				Value: writePoolStrategyLeastUsed,
+				Help:  "Pick the healthy member with the least effective bytes used in the last 24 hours.",
+			}, {
+				Value: writePoolStrategyFillThenNext,
+				Help:  "Fill members in configured order until they reach the daily soft limit.",
+			}},
+		}, {
+			Name:    "write_pool_daily_soft_limit",
+			Default: fs.SizeSuffix(700 * fs.Gibi),
+			Help: `Rolling 24 hour upload soft limit per write pool member.
+
+Members at or above this limit are avoided when other healthy members are
+below it. This is a scheduling hint only; it does not block uploads.
+`,
+			Advanced: true,
+		}, {
+			Name:    "write_pool_cooldown",
+			Default: fs.Duration(24 * time.Hour),
+			Help: `Observed cooldown after a write pool member reports its upload quota is exhausted.
+
+The member is not selected for new uploads until the cooldown expires.
+`,
+			Advanced: true,
+		}, {
+			Name:    "write_pool_probe_interval",
+			Default: fs.Duration(30 * time.Minute),
+			Help: `Minimum interval before a cooling write pool member may be probed.
+
+When no healthy member is available, a cooling member may receive a single
+half-open probe upload after this interval has elapsed since it was blocked
+or last probed. Set to 0 to disable early probing.
+`,
+			Advanced: true,
+		}, {
+			Name:    "write_pool_rate_limit_retries",
+			Default: 3,
+			Help: `Consecutive userRateLimitExceeded responses before a write pool member is considered out of quota.
+
+Transient rate limit jitter below this threshold is retried with pacer
+backoff; reaching the threshold puts the member into cooldown.
+`,
+			Advanced: true,
+		}, {
+			Name:    "write_pool_ledger_path",
+			Default: "",
+			Help: `Path for the write pool rolling 24 hour ledger and cooldown state JSON.
+
+Leave blank for the default under the rclone cache directory, or set to
+"off" to disable persistence.
+`,
+			Advanced: true,
 		}}...),
 	})
 
@@ -849,6 +918,13 @@ type Options struct {
 	EnforceExpansiveAccess    bool                 `config:"metadata_enforce_expansive_access"`
 	Enc                       encoder.MultiEncoder `config:"encoding"`
 	EnvAuth                   bool                 `config:"env_auth"`
+	WritePoolRemotes          string               `config:"write_pool_remotes"`
+	WritePoolStrategy         string               `config:"write_pool_strategy"`
+	WritePoolDailySoftLimit   fs.SizeSuffix        `config:"write_pool_daily_soft_limit"`
+	WritePoolCooldown         fs.Duration          `config:"write_pool_cooldown"`
+	WritePoolProbeInterval    fs.Duration          `config:"write_pool_probe_interval"`
+	WritePoolRateLimitRetries int                  `config:"write_pool_rate_limit_retries"`
+	WritePoolLedgerPath       string               `config:"write_pool_ledger_path"`
 }
 
 // Fs represents a remote drive server
@@ -865,6 +941,8 @@ type Fs struct {
 	dirCache         *dircache.DirCache // Map of directory path to directory id
 	lastQuery        string             // Last query string to check in unit tests
 	pacer            *fs.Pacer          // To pace the API calls
+	writePool        *writePool         // optional multi-account upload write pool
+	uploadBaseURL    string             // override upload endpoint (tests only)
 	exportExtensions []string           // preferred extensions to download docs
 	importMimeTypes  []string           // MIME types to convert to docs
 	isTeamDrive      bool               // true if this is a team drive
@@ -1446,10 +1524,24 @@ func newFs(ctx context.Context, name, path string, m configmap.Mapper) (*Fs, err
 }
 
 // NewFs constructs an Fs from the path, container:path
-func NewFs(ctx context.Context, name, path string, m configmap.Mapper) (fs.Fs, error) {
+func NewFs(ctx context.Context, name, path string, m configmap.Mapper) (retFs fs.Fs, retErr error) {
 	f, err := newFs(ctx, name, path, m)
 	if err != nil {
 		return nil, err
+	}
+
+	if strings.TrimSpace(f.opt.WritePoolRemotes) != "" {
+		createdPool, err := f.initWritePool(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if createdPool {
+			defer func() {
+				if retErr != nil && retErr != fs.ErrorIsFile && f.writePool != nil {
+					unregisterWritePool(f.writePool)
+				}
+			}()
+		}
 	}
 
 	// Set the root folder ID
@@ -2591,30 +2683,46 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 	} else {
 		createInfo.MimeType = fs.MimeTypeFromName(remote)
 	}
-	updateMetadata, err := f.fetchAndUpdateMetadata(ctx, src, options, createInfo, false)
+	target, lease, err := f.acquireWriteLease(ctx, size)
+	if err != nil {
+		return nil, err
+	}
+	defer lease.Abort()
+
+	updateMetadata, err := f.withWriteTarget(target).fetchAndUpdateMetadata(ctx, src, options, createInfo, false)
 	if err != nil {
 		return nil, err
 	}
 
 	var info *drive.File
 	if size >= 0 && size < int64(f.opt.UploadCutoff) {
+		svc := f.svc
+		p := f.pacer
+		retry := f.shouldRetry
+		if target != nil {
+			svc = target.svc
+			p = target.pacer
+			retry = target.lease.shouldRetry
+		}
 		// Make the API request to upload metadata and file data.
 		// Don't retry, return a retry error instead
-		err = f.pacer.CallNoRetry(func() (bool, error) {
-			info, err = f.svc.Files.Create(createInfo).
+		err = p.CallNoRetry(func() (bool, error) {
+			info, err = svc.Files.Create(createInfo).
 				Media(in, googleapi.ContentType(srcMimeType), googleapi.ChunkSize(0)).
 				Fields(partialFields).
 				SupportsAllDrives(true).
 				KeepRevisionForever(f.opt.KeepRevisionForever).
 				Context(ctx).Do()
-			return f.shouldRetry(ctx, err)
+			return retry(ctx, err)
 		})
+		err = f.completeWriteLease(lease, info, size, err)
 		if err != nil {
 			return nil, err
 		}
 	} else {
 		// Upload the file in chunks
-		info, err = f.Upload(ctx, in, size, srcMimeType, "", remote, createInfo)
+		info, err = f.uploadWithTarget(ctx, target, in, size, srcMimeType, "", remote, createInfo)
+		err = f.completeWriteLease(lease, info, size, err)
 		if err != nil {
 			return nil, err
 		}
@@ -4517,23 +4625,45 @@ func (o *linkObject) Open(ctx context.Context, options ...fs.OpenOption) (in io.
 func (o *baseObject) update(ctx context.Context, updateInfo *drive.File, uploadMimeType string, in io.Reader,
 	src fs.ObjectInfo,
 ) (info *drive.File, err error) {
+	target, lease, err := o.fs.acquireWriteLease(ctx, src.Size())
+	if err != nil {
+		return nil, err
+	}
+	defer lease.Abort()
+	return o.updateWithLease(ctx, target, lease, updateInfo, uploadMimeType, in, src)
+}
+
+func (o *baseObject) updateWithLease(ctx context.Context, target *writeTarget, lease *writeLease, updateInfo *drive.File, uploadMimeType string, in io.Reader,
+	src fs.ObjectInfo,
+) (info *drive.File, err error) {
 	// Make the API request to upload metadata and file data.
 	size := src.Size()
 	if size >= 0 && size < int64(o.fs.opt.UploadCutoff) {
+		svc := o.fs.svc
+		p := o.fs.pacer
+		retry := o.fs.shouldRetry
+		if target != nil {
+			svc = target.svc
+			p = target.pacer
+			retry = target.lease.shouldRetry
+		}
 		// Don't retry, return a retry error instead
-		err = o.fs.pacer.CallNoRetry(func() (bool, error) {
-			info, err = o.fs.svc.Files.Update(actualID(o.id), updateInfo).
+		err = p.CallNoRetry(func() (bool, error) {
+			info, err = svc.Files.Update(actualID(o.id), updateInfo).
 				Media(in, googleapi.ContentType(uploadMimeType), googleapi.ChunkSize(0)).
 				Fields(partialFields).
 				SupportsAllDrives(true).
 				KeepRevisionForever(o.fs.opt.KeepRevisionForever).
 				Context(ctx).Do()
-			return o.fs.shouldRetry(ctx, err)
+			return retry(ctx, err)
 		})
-		return
+		err = o.fs.completeWriteLease(lease, info, size, err)
+		return info, err
 	}
 	// Upload the file in chunks
-	return o.fs.Upload(ctx, in, size, uploadMimeType, o.id, o.remote, updateInfo)
+	info, err = o.fs.uploadWithTarget(ctx, target, in, size, uploadMimeType, o.id, o.remote, updateInfo)
+	err = o.fs.completeWriteLease(lease, info, size, err)
+	return info, err
 }
 
 // Update the already existing object
@@ -4568,12 +4698,18 @@ func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, op
 		ModifiedTime: src.ModTime(ctx).Format(timeFormatOut),
 	}
 
-	updateMetadata, err := o.fs.fetchAndUpdateMetadata(ctx, src, options, updateInfo, true)
+	target, lease, err := o.fs.acquireWriteLease(ctx, src.Size())
+	if err != nil {
+		return err
+	}
+	defer lease.Abort()
+
+	updateMetadata, err := o.fs.withWriteTarget(target).fetchAndUpdateMetadata(ctx, src, options, updateInfo, true)
 	if err != nil {
 		return err
 	}
 
-	info, err := o.baseObject.update(ctx, updateInfo, srcMimeType, in, src)
+	info, err := o.baseObject.updateWithLease(ctx, target, lease, updateInfo, srcMimeType, in, src)
 	if err != nil {
 		return err
 	}

@@ -30,12 +30,24 @@ import (
 const (
 	// statusResumeIncomplete is the code returned by the Google uploader when the transfer is not yet complete.
 	statusResumeIncomplete = 308
+
+	// defaultUploadEndpoint is the Google Drive resumable upload endpoint.
+	defaultUploadEndpoint = "https://www.googleapis.com/upload/drive/v3/files"
 )
+
+// uploadEndpoint returns the URL used to initiate resumable uploads.
+func (f *Fs) uploadEndpoint() string {
+	if f.uploadBaseURL != "" {
+		return f.uploadBaseURL
+	}
+	return defaultUploadEndpoint
+}
 
 // resumableUpload is used by the generated APIs to provide resumable uploads.
 // It is not used by developers directly.
 type resumableUpload struct {
 	f      *Fs
+	target *writeTarget
 	remote string
 	// URI is the resumable resource destination provided by the server after specifying "&uploadType=resumable".
 	URI string
@@ -51,6 +63,13 @@ type resumableUpload struct {
 
 // Upload the io.Reader in of size bytes with contentType and info
 func (f *Fs) Upload(ctx context.Context, in io.Reader, size int64, contentType, fileID, remote string, info *drive.File) (*drive.File, error) {
+	return f.uploadWithTarget(ctx, nil, in, size, contentType, fileID, remote, info)
+}
+
+// uploadWithTarget uploads like Upload, optionally routing the upload through
+// a write pool member. When target is nil this behaves exactly like the
+// original Upload using f's client, pacer and retry policy.
+func (f *Fs) uploadWithTarget(ctx context.Context, target *writeTarget, in io.Reader, size int64, contentType, fileID, remote string, info *drive.File) (*drive.File, error) {
 	params := url.Values{
 		"alt":        {"json"},
 		"uploadType": {"resumable"},
@@ -60,7 +79,7 @@ func (f *Fs) Upload(ctx context.Context, in io.Reader, size int64, contentType, 
 	if f.opt.KeepRevisionForever {
 		params.Set("keepRevisionForever", "true")
 	}
-	urls := "https://www.googleapis.com/upload/drive/v3/files"
+	urls := f.uploadEndpoint()
 	method := "POST"
 	if fileID != "" {
 		params.Set("setModifiedDate", "true")
@@ -68,9 +87,25 @@ func (f *Fs) Upload(ctx context.Context, in io.Reader, size int64, contentType, 
 		method = "PATCH"
 	}
 	urls += "?" + params.Encode()
+
+	client := f.client
+	p := f.pacer
+	shouldRetry := f.shouldRetry
+	if target != nil {
+		if target.client != nil {
+			client = target.client
+		}
+		if target.pacer != nil {
+			p = target.pacer
+		}
+		if target.lease != nil {
+			shouldRetry = target.lease.shouldRetry
+		}
+	}
+
 	var res *http.Response
 	var err error
-	err = f.pacer.Call(func() (bool, error) {
+	err = p.Call(func() (bool, error) {
 		var body io.Reader
 		body, err = googleapi.WithoutDataWrapper.JSONReader(info)
 		if err != nil {
@@ -89,12 +124,12 @@ func (f *Fs) Upload(ctx context.Context, in io.Reader, size int64, contentType, 
 		if size >= 0 {
 			req.Header.Set("X-Upload-Content-Length", fmt.Sprintf("%v", size))
 		}
-		res, err = f.client.Do(req)
+		res, err = client.Do(req)
 		if err == nil {
 			defer googleapi.CloseBody(res)
 			err = googleapi.CheckResponse(res)
 		}
-		return f.shouldRetry(ctx, err)
+		return shouldRetry(ctx, err)
 	})
 	if err != nil {
 		return nil, err
@@ -102,6 +137,7 @@ func (f *Fs) Upload(ctx context.Context, in io.Reader, size int64, contentType, 
 	loc := res.Header.Get("Location")
 	rx := &resumableUpload{
 		f:             f,
+		target:        target,
 		remote:        remote,
 		URI:           loc,
 		Media:         in,
@@ -109,6 +145,33 @@ func (f *Fs) Upload(ctx context.Context, in io.Reader, size int64, contentType, 
 		ContentLength: size,
 	}
 	return rx.Upload(ctx)
+}
+
+func (rx *resumableUpload) client() *http.Client {
+	if rx.target != nil && rx.target.client != nil {
+		return rx.target.client
+	}
+	return rx.f.client
+}
+
+func (rx *resumableUpload) pacer() *fs.Pacer {
+	if rx.target != nil && rx.target.pacer != nil {
+		return rx.target.pacer
+	}
+	return rx.f.pacer
+}
+
+func (rx *resumableUpload) shouldRetry(ctx context.Context, err error) (bool, error) {
+	if rx.target != nil && rx.target.lease != nil {
+		return rx.target.lease.shouldRetry(ctx, err)
+	}
+	return rx.f.shouldRetry(ctx, err)
+}
+
+func (rx *resumableUpload) onChunkSuccess() {
+	if rx.target != nil && rx.target.lease != nil {
+		rx.target.lease.onChunkSuccess()
+	}
 }
 
 // Make an http.Request for the range passed in
@@ -137,7 +200,7 @@ func (rx *resumableUpload) makeRequest(ctx context.Context, start int64, body io
 func (rx *resumableUpload) transferChunk(ctx context.Context, start int64, chunk io.ReadSeeker, chunkSize int64) (int, error) {
 	_, _ = chunk.Seek(0, io.SeekStart)
 	req := rx.makeRequest(ctx, start, chunk, chunkSize)
-	res, err := rx.f.client.Do(req)
+	res, err := rx.client().Do(req)
 	if err != nil {
 		return 599, err
 	}
@@ -204,11 +267,12 @@ func (rx *resumableUpload) Upload(ctx context.Context) (*drive.File, error) {
 		}
 
 		// Transfer the chunk
-		err = rx.f.pacer.Call(func() (bool, error) {
+		err = rx.pacer().Call(func() (bool, error) {
 			fs.Debugf(rx.remote, "Sending chunk %d length %d", start, reqSize)
 			StatusCode, err = rx.transferChunk(ctx, start, rw, reqSize)
-			again, err := rx.f.shouldRetry(ctx, err)
+			again, err := rx.shouldRetry(ctx, err)
 			if StatusCode == statusResumeIncomplete || StatusCode == http.StatusCreated || StatusCode == http.StatusOK {
+				rx.onChunkSuccess()
 				again = false
 				err = nil
 			}
