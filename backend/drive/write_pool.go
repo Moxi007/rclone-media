@@ -59,10 +59,11 @@ type writePoolSnapshot struct {
 	rateLimitRetries int
 }
 
-// writePoolLedgerEntry is upload bytes aggregated into one UTC minute bucket.
+// writePoolLedgerEntry is upload bytes and count aggregated into one UTC minute bucket.
 type writePoolLedgerEntry struct {
 	BucketUnixMin int64 `json:"bucket_unix_min"`
 	Bytes         int64 `json:"bytes"`
+	Uploads       int64 `json:"uploads,omitempty"`
 }
 
 // writePoolLedgerMember is the persisted runtime state of one member.
@@ -73,6 +74,8 @@ type writePoolLedgerMember struct {
 	CooldownUntil time.Time              `json:"cooldown_until,omitempty"`
 	LastProbeAt   time.Time              `json:"last_probe_at,omitempty"`
 	LastError     string                 `json:"last_error,omitempty"`
+	CooldownCount int64                  `json:"cooldown_count,omitempty"`
+	FailureCount  int64                  `json:"failure_count,omitempty"`
 }
 
 // writePoolLedgerFile is the JSON ledger persisted to disk.
@@ -102,6 +105,8 @@ type writePoolMember struct {
 	probeInFlight                bool
 	consecutiveUserRateLimitHits int
 	lastError                    string
+	cooldownCount                int64
+	failureCount                 int64
 	entries                      []writePoolLedgerEntry
 	replacement                  *writePoolMember
 }
@@ -201,11 +206,14 @@ type writePoolMemberStatus struct {
 	InFlight                 int
 	InFlightBytes            int64
 	Uploaded24hBytes         int64
+	Uploaded24hCount         int64
 	Effective24hBytes        int64
 	RemainingSoftBytes       int64
 	BlockedAt                string
 	CooldownUntil            string
 	CooldownRemainingSeconds int64
+	CooldownCount            int64
+	FailureCount             int64
 	LastError                string
 }
 
@@ -341,6 +349,8 @@ func cloneWritePoolLedgerMember(rec *writePoolLedgerMember) *writePoolLedgerMemb
 		CooldownUntil: rec.CooldownUntil,
 		LastProbeAt:   rec.LastProbeAt,
 		LastError:     rec.LastError,
+		CooldownCount: rec.CooldownCount,
+		FailureCount:  rec.FailureCount,
 	}
 }
 
@@ -352,6 +362,8 @@ func snapshotWritePoolLedgerMemberLocked(m *writePoolMember) *writePoolLedgerMem
 		CooldownUntil: m.cooldownUntil,
 		LastProbeAt:   m.lastProbeAt,
 		LastError:     m.lastError,
+		CooldownCount: m.cooldownCount,
+		FailureCount:  m.failureCount,
 	}
 }
 
@@ -362,6 +374,8 @@ func applyWritePoolLedgerMember(m *writePoolMember, rec *writePoolLedgerMember) 
 	m.cooldownUntil = rec.CooldownUntil
 	m.lastProbeAt = rec.LastProbeAt
 	m.lastError = rec.LastError
+	m.cooldownCount = rec.CooldownCount
+	m.failureCount = rec.FailureCount
 }
 
 func (wp *writePool) validateMemberSpec(spec *writePoolMemberSpec) error {
@@ -641,6 +655,14 @@ func entriesBytes(entries []writePoolLedgerEntry) int64 {
 	return total
 }
 
+func entriesUploads(entries []writePoolLedgerEntry) int64 {
+	var total int64
+	for _, entry := range entries {
+		total += entry.Uploads
+	}
+	return total
+}
+
 func writePoolBucketMinute(t time.Time) int64 {
 	return t.Unix() / 60
 }
@@ -656,7 +678,7 @@ func (wp *writePool) pruneLocked(snap *writePoolSnapshot, now time.Time) {
 		if len(m.entries) > 0 {
 			kept := m.entries[:0]
 			for _, entry := range m.entries {
-				if entry.Bytes != 0 && entry.BucketUnixMin >= cutoffMin {
+				if (entry.Bytes != 0 || entry.Uploads != 0) && entry.BucketUnixMin >= cutoffMin {
 					kept = append(kept, entry)
 				}
 			}
@@ -696,17 +718,18 @@ func trimOldestEntries(m *writePoolMember) {
 }
 
 func addLedgerEntryLocked(m *writePoolMember, now time.Time, bytes int64) {
-	if bytes <= 0 {
-		return
+	if bytes < 0 {
+		bytes = 0
 	}
 	bucket := writePoolBucketMinute(now)
 	for i := range m.entries {
 		if m.entries[i].BucketUnixMin == bucket {
 			m.entries[i].Bytes += bytes
+			m.entries[i].Uploads++
 			return
 		}
 	}
-	m.entries = append(m.entries, writePoolLedgerEntry{BucketUnixMin: bucket, Bytes: bytes})
+	m.entries = append(m.entries, writePoolLedgerEntry{BucketUnixMin: bucket, Bytes: bytes, Uploads: 1})
 	if len(m.entries) > writePoolLedgerMaxItems {
 		trimOldestEntries(m)
 	}
@@ -1033,12 +1056,12 @@ func (l *writeLease) shouldRetry(ctx context.Context, err error) (bool, error) {
 }
 
 // Abort releases an incomplete lease if Complete has not yet been called
-// (for example, on panic unwinding).
+// (for example, on panic unwinding or pre-upload metadata failure).
 func (l *writeLease) Abort() {
 	if l == nil {
 		return
 	}
-	l.Complete(0, errors.New("upload aborted"))
+	l.complete(0, errors.New("upload aborted"), true)
 }
 
 // terminalReplacementLocked walks the replacement chain to the latest member
@@ -1059,6 +1082,10 @@ func terminalReplacementLocked(m *writePoolMember) *writePoolMember {
 // Complete releases the lease reservation and updates the member state.
 // Safe to call more than once; only the first call takes effect.
 func (l *writeLease) Complete(uploadedBytes int64, uploadErr error) {
+	l.complete(uploadedBytes, uploadErr, false)
+}
+
+func (l *writeLease) complete(uploadedBytes int64, uploadErr error, aborted bool) {
 	if l == nil {
 		return
 	}
@@ -1089,9 +1116,7 @@ func (l *writeLease) Complete(uploadedBytes int64, uploadErr error) {
 		switch {
 		case uploadErr == nil:
 			m.consecutiveUserRateLimitHits = 0
-			if uploadedBytes > 0 {
-				addLedgerEntryLocked(m, now, uploadedBytes)
-			}
+			addLedgerEntryLocked(m, now, uploadedBytes)
 			if l.probe {
 				m.cooldownUntil = time.Time{}
 				m.blockedAt = time.Time{}
@@ -1099,9 +1124,7 @@ func (l *writeLease) Complete(uploadedBytes int64, uploadErr error) {
 			}
 			if target != m {
 				target.consecutiveUserRateLimitHits = 0
-				if uploadedBytes > 0 {
-					addLedgerEntryLocked(target, now, uploadedBytes)
-				}
+				addLedgerEntryLocked(target, now, uploadedBytes)
 				if l.probe {
 					target.cooldownUntil = time.Time{}
 					target.blockedAt = time.Time{}
@@ -1110,6 +1133,8 @@ func (l *writeLease) Complete(uploadedBytes int64, uploadErr error) {
 			}
 		case tripped:
 			m.consecutiveUserRateLimitHits = 0
+			m.failureCount++
+			m.cooldownCount++
 			if snap != nil {
 				m.blockedAt = now
 				m.cooldownUntil = now.Add(snap.cooldown)
@@ -1121,11 +1146,18 @@ func (l *writeLease) Complete(uploadedBytes int64, uploadErr error) {
 			m.probeInFlight = false
 			if target != m {
 				target.consecutiveUserRateLimitHits = 0
+				target.failureCount++
+				target.cooldownCount++
 				if target.cooldownUntil.Before(m.cooldownUntil) {
 					target.blockedAt = m.blockedAt
 					target.cooldownUntil = m.cooldownUntil
 					target.lastError = m.lastError
 				}
+			}
+		case !aborted:
+			m.failureCount++
+			if target != m {
+				target.failureCount++
 			}
 		}
 		// Keep retired history in sync when the terminal member has been
@@ -1169,7 +1201,7 @@ func (f *Fs) acquireWriteLease(ctx context.Context, size int64) (*writeTarget, *
 // completeWriteLease finalises an upload lease and converts quota trips into
 // retryable errors so the upper VFS/copy layer reopens the file and lets the
 // pool choose the next healthy member with a fresh reader.
-func (f *Fs) completeWriteLease(lease *writeLease, info *drive.File, size int64, err error) error {
+func (f *Fs) completeWriteLease(lease *writeLease, remote string, info *drive.File, size int64, err error) error {
 	if lease == nil {
 		return err
 	}
@@ -1179,6 +1211,11 @@ func (f *Fs) completeWriteLease(lease *writeLease, info *drive.File, size int64,
 		if !tripped {
 			return err
 		}
+		cooldown := writePoolWindow
+		if snap := lease.pool.snapshot.Load(); snap != nil && snap.cooldown > 0 {
+			cooldown = snap.cooldown
+		}
+		fs.Logf(remote, "drive write pool: member %q entered cooldown (%s): %v", lease.member.name, cooldown, err)
 		wrapped := fmt.Errorf("drive write pool member %q reached upload quota, switched to cooldown: %w", lease.member.name, err)
 		if f.opt.StopOnUploadLimit && !lease.pool.hasHealthyMember() {
 			return fserrors.FatalError(wrapped)
@@ -1193,6 +1230,11 @@ func (f *Fs) completeWriteLease(lease *writeLease, info *drive.File, size int64,
 		actual = size
 	}
 	lease.Complete(actual, nil)
+	if lease.probe {
+		fs.Logf(remote, "drive write pool: probe upload succeeded via member %q (%d bytes), cleared cooldown", lease.member.name, actual)
+	} else {
+		fs.Infof(remote, "drive write pool: uploaded via member %q (%d bytes)", lease.member.name, actual)
+	}
 	return nil
 }
 
@@ -1262,6 +1304,8 @@ func (wp *writePool) copyLedger() *writePoolLedgerFile {
 			CooldownUntil: m.cooldownUntil,
 			LastProbeAt:   m.lastProbeAt,
 			LastError:     m.lastError,
+			CooldownCount: m.cooldownCount,
+			FailureCount:  m.failureCount,
 		}
 	}
 	if snap != nil {
@@ -1282,7 +1326,7 @@ func (wp *writePool) copyLedger() *writePoolLedgerFile {
 		cloned := cloneWritePoolLedgerMember(rec)
 		kept := cloned.Entries[:0]
 		for _, entry := range cloned.Entries {
-			if entry.Bytes != 0 && entry.BucketUnixMin >= cutoffMin {
+			if (entry.Bytes != 0 || entry.Uploads != 0) && entry.BucketUnixMin >= cutoffMin {
 				kept = append(kept, entry)
 			}
 		}
@@ -1308,6 +1352,8 @@ func copyWritePoolMemberStateLocked(dst, src *writePoolMember) {
 	dst.cooldownUntil = src.cooldownUntil
 	dst.lastProbeAt = src.lastProbeAt
 	dst.lastError = src.lastError
+	dst.cooldownCount = src.cooldownCount
+	dst.failureCount = src.failureCount
 }
 
 func (wp *writePool) loadPrimaryOptions() (*Options, error) {
@@ -1560,11 +1606,14 @@ func (wp *writePool) memberStatusLocked(snap *writePoolSnapshot, m *writePoolMem
 		InFlight:                 m.inFlight,
 		InFlightBytes:            m.inFlightBytes,
 		Uploaded24hBytes:         used,
+		Uploaded24hCount:         entriesUploads(m.entries),
 		Effective24hBytes:        effective,
 		RemainingSoftBytes:       remaining,
 		BlockedAt:                formatWritePoolTime(m.blockedAt),
 		CooldownUntil:            formatWritePoolTime(m.cooldownUntil),
 		CooldownRemainingSeconds: remainingSeconds,
+		CooldownCount:            m.cooldownCount,
+		FailureCount:             m.failureCount,
 		LastError:                m.lastError,
 	}
 }

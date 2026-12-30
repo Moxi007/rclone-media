@@ -2715,14 +2715,14 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 				Context(ctx).Do()
 			return retry(ctx, err)
 		})
-		err = f.completeWriteLease(lease, info, size, err)
+		err = f.completeWriteLease(lease, remote, info, size, err)
 		if err != nil {
 			return nil, err
 		}
 	} else {
 		// Upload the file in chunks
 		info, err = f.uploadWithTarget(ctx, target, in, size, srcMimeType, "", remote, createInfo)
-		err = f.completeWriteLease(lease, info, size, err)
+		err = f.completeWriteLease(lease, remote, info, size, err)
 		if err != nil {
 			return nil, err
 		}
@@ -4657,12 +4657,12 @@ func (o *baseObject) updateWithLease(ctx context.Context, target *writeTarget, l
 				Context(ctx).Do()
 			return retry(ctx, err)
 		})
-		err = o.fs.completeWriteLease(lease, info, size, err)
+		err = o.fs.completeWriteLease(lease, o.remote, info, size, err)
 		return info, err
 	}
 	// Upload the file in chunks
 	info, err = o.fs.uploadWithTarget(ctx, target, in, size, uploadMimeType, o.id, o.remote, updateInfo)
-	err = o.fs.completeWriteLease(lease, info, size, err)
+	err = o.fs.completeWriteLease(lease, o.remote, info, size, err)
 	return info, err
 }
 

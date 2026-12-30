@@ -1758,8 +1758,9 @@ func TestWritePoolRC(t *testing.T) {
 	require.True(t, ok)
 	for _, key := range []string{
 		"name", "state", "isPrimary", "enabled", "inFlight", "inFlightBytes",
-		"uploaded24hBytes", "effective24hBytes", "remainingSoftBytes",
-		"blockedAt", "cooldownUntil", "cooldownRemainingSeconds", "lastError",
+		"uploaded24hBytes", "uploaded24hCount", "effective24hBytes", "remainingSoftBytes",
+		"blockedAt", "cooldownUntil", "cooldownRemainingSeconds",
+		"cooldownCount", "failureCount", "lastError",
 	} {
 		_, present := first[key]
 		assert.True(t, present, "status member missing key %q", key)
@@ -2304,4 +2305,106 @@ func TestWritePoolRegistryTupleIsolation(t *testing.T) {
 	out1After, err := call.Fn(context.Background(), rc.Params{"remote": "gdsame"})
 	require.NoError(t, err)
 	assert.Equal(t, "td1", out1After["teamDrive"])
+}
+
+func TestWritePoolCountersPersistenceAndLegacyLedger(t *testing.T) {
+	clock := newFakeClock()
+	now := clock.Now()
+	ledgerPath := filepath.Join(t.TempDir(), "ledger.json")
+
+	// Seed a legacy v1 ledger missing uploads, cooldown_count and failure_count.
+	legacyJSON := fmt.Sprintf(`{
+  "version": 1,
+  "updated_at": %q,
+  "members": {
+    "m1": {
+      "entries": [
+        {"bucket_unix_min": %d, "bytes": 500}
+      ]
+    }
+  }
+}`, now.Format(time.RFC3339), writePoolBucketMinute(now.Add(-5*time.Minute)))
+	require.NoError(t, os.WriteFile(ledgerPath, []byte(legacyJSON), 0o600))
+
+	api := newMockDriveAPI(t)
+	opt := defaultTestPoolOptions(ledgerPath)
+	opt.WritePoolRemotes = "m1,m2"
+	opt.WritePoolDailySoftLimit = fs.SizeSuffix(10_000)
+
+	specs := map[string]*writePoolMemberSpec{
+		"m1": testMemberSpec(api, t, "m1", "fp-m1"),
+		"m2": testMemberSpec(api, t, "m2", "fp-m2"),
+	}
+	f := newPoolTestFs(t, api, "gd", opt)
+	newTestPool(t, api, clock, f, nil, specs)
+
+	// Legacy bytes load intact with zeroed new counters.
+	st := f.writePool.status()
+	require.Len(t, st.Members, 2)
+	assert.Equal(t, int64(500), st.Members[0].Uploaded24hBytes)
+	assert.Equal(t, int64(0), st.Members[0].Uploaded24hCount)
+	assert.Equal(t, int64(0), st.Members[0].CooldownCount)
+	assert.Equal(t, int64(0), st.Members[0].FailureCount)
+
+	// Abort must not increment failure or cooldown counts.
+	_, lease, err := f.acquireWriteLease(context.Background(), 100)
+	require.NoError(t, err)
+	require.Equal(t, "m2", lease.member.name)
+	lease.Abort()
+	st = f.writePool.status()
+	assert.Equal(t, int64(0), st.Members[1].FailureCount)
+	assert.Equal(t, int64(0), st.Members[1].CooldownCount)
+
+	// Successful uploads (including empty file) increment uploaded24hCount.
+	_, err = putTestData(context.Background(), f, "f1.bin", bytes.Repeat([]byte("a"), 200))
+	require.NoError(t, err)
+	_, err = putTestData(context.Background(), f, "empty.bin", nil)
+	require.NoError(t, err)
+	st = f.writePool.status()
+	assert.Equal(t, int64(200), st.Members[1].Uploaded24hBytes)
+	assert.Equal(t, int64(2), st.Members[1].Uploaded24hCount)
+
+	// Non-quota failure increments failureCount only.
+	_, failLease, err := f.acquireWriteLease(context.Background(), 50)
+	require.NoError(t, err)
+	require.Equal(t, "m2", failLease.member.name)
+	failLease.Complete(0, errors.New("network reset"))
+	st = f.writePool.status()
+	assert.Equal(t, int64(1), st.Members[1].FailureCount)
+	assert.Equal(t, int64(0), st.Members[1].CooldownCount)
+
+	// Quota trip on m2 increments both failureCount and cooldownCount.
+	api.setHandler("m2", func(w http.ResponseWriter, r *http.Request) bool {
+		_, _ = io.Copy(io.Discard, r.Body)
+		writeGoogleError(w, http.StatusForbidden, "uploadLimitExceeded", "quota reached")
+		return true
+	})
+	_, err = putTestData(context.Background(), f, "trip.bin", bytes.Repeat([]byte("b"), 128))
+	require.Error(t, err)
+	st = f.writePool.status()
+	assert.Equal(t, "cooldown", st.Members[1].State)
+	assert.Equal(t, int64(2), st.Members[1].FailureCount)
+	assert.Equal(t, int64(1), st.Members[1].CooldownCount)
+
+	// clearCooldown clears active cooldown window while keeping historical counters.
+	require.NoError(t, f.writePool.clearCooldown("m2"))
+	st = f.writePool.status()
+	assert.Equal(t, "healthy", st.Members[1].State)
+	assert.Equal(t, int64(2), st.Members[1].FailureCount)
+	assert.Equal(t, int64(1), st.Members[1].CooldownCount)
+
+	// Restarting from the persisted ledger preserves all counters and 24h counts.
+	clock.Advance(time.Minute)
+	fReloaded := newPoolTestFs(t, api, "gd", opt)
+	newTestPool(t, api, clock, fReloaded, nil, map[string]*writePoolMemberSpec{
+		"m1": testMemberSpec(api, t, "m1", "fp-m1"),
+		"m2": testMemberSpec(api, t, "m2", "fp-m2"),
+	})
+	st2 := fReloaded.writePool.status()
+	require.Len(t, st2.Members, 2)
+	assert.Equal(t, int64(500), st2.Members[0].Uploaded24hBytes)
+	assert.Equal(t, int64(200), st2.Members[1].Uploaded24hBytes)
+	assert.Equal(t, int64(2), st2.Members[1].Uploaded24hCount)
+	assert.Equal(t, int64(2), st2.Members[1].FailureCount)
+	assert.Equal(t, int64(1), st2.Members[1].CooldownCount)
 }

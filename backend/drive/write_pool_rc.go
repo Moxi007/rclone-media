@@ -155,11 +155,14 @@ func writePoolMemberStatusToParams(m writePoolMemberStatus) rc.Params {
 		"inFlight":                 m.InFlight,
 		"inFlightBytes":            m.InFlightBytes,
 		"uploaded24hBytes":         m.Uploaded24hBytes,
+		"uploaded24hCount":         m.Uploaded24hCount,
 		"effective24hBytes":        m.Effective24hBytes,
 		"remainingSoftBytes":       m.RemainingSoftBytes,
 		"blockedAt":                m.BlockedAt,
 		"cooldownUntil":            m.CooldownUntil,
 		"cooldownRemainingSeconds": m.CooldownRemainingSeconds,
+		"cooldownCount":            m.CooldownCount,
+		"failureCount":             m.FailureCount,
 		"lastError":                m.LastError,
 	}
 }
