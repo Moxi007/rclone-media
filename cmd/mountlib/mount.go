@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/rclone/rclone/cmd"
+	"github.com/rclone/rclone/cmd/mountlib/vfshttp"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/config/flags"
@@ -149,6 +151,58 @@ var OptionsInfo = fs.Options{{
 	Help:    "Mount as remote network drive, instead of fixed disk drive (supported on Windows only)",
 	Groups:  "Mount",
 }, {
+	Name:    "vfs_http_addr",
+	Default: "",
+	Help:    "Listen address for the embedded read-only VFS HTTP server (empty disables it). Supports host:port, http://host:port, unix:///path.sock or an absolute socket path",
+	Groups:  "Mount",
+}, {
+	Name:    "vfs_http_base_url",
+	Default: "",
+	Help:    "URL path prefix for the embedded VFS HTTP server, e.g. /vfs",
+	Groups:  "Mount",
+}, {
+	Name:       "vfs_http_token",
+	Default:    "",
+	Help:       "Bearer token required by the embedded VFS HTTP server",
+	Groups:     "Mount",
+	IsPassword: true,
+}, {
+	Name:    "vfs_http_user",
+	Default: "",
+	Help:    "Basic Auth username required by the embedded VFS HTTP server (must be paired with vfs_http_pass)",
+	Groups:  "Mount",
+}, {
+	Name:       "vfs_http_pass",
+	Default:    "",
+	Help:       "Basic Auth password required by the embedded VFS HTTP server (must be paired with vfs_http_user)",
+	Groups:     "Mount",
+	IsPassword: true,
+}, {
+	Name:    "vfs_http_allow_insecure_remote",
+	Default: false,
+	Help:    "Allow the embedded VFS HTTP server to listen on a non-loopback address without authentication",
+	Groups:  "Mount",
+}, {
+	Name:    "vfs_http_unix_socket_mode",
+	Default: "0660",
+	Help:    "Permission bits for the embedded VFS HTTP Unix socket (octal, e.g. 0660)",
+	Groups:  "Mount",
+}, {
+	Name:    "vfs_http_read_header_timeout",
+	Default: fs.Duration(10 * time.Second),
+	Help:    "Maximum time to read request headers for the embedded VFS HTTP server",
+	Groups:  "Mount",
+}, {
+	Name:    "vfs_http_idle_timeout",
+	Default: fs.Duration(60 * time.Second),
+	Help:    "Idle timeout for keep-alive connections on the embedded VFS HTTP server",
+	Groups:  "Mount",
+}, {
+	Name:    "vfs_http_shutdown_timeout",
+	Default: fs.Duration(5 * time.Second),
+	Help:    "Graceful shutdown timeout for the embedded VFS HTTP server before forcing active streams closed",
+	Groups:  "Mount",
+}, {
 	Name: "daemon_wait",
 	Default: func() fs.Duration {
 		switch runtime.GOOS {
@@ -195,6 +249,17 @@ type Options struct {
 	NetworkMode        bool          `config:"network_mode"` // Windows only
 	DirectIO           bool          `config:"direct_io"`    // use Direct IO for file access
 	CaseInsensitive    fs.Tristate   `config:"mount_case_insensitive"`
+
+	VFSHTTPAddr                string      `config:"vfs_http_addr"`
+	VFSHTTPBaseURL             string      `config:"vfs_http_base_url"`
+	VFSHTTPToken               string      `config:"vfs_http_token"`
+	VFSHTTPUser                string      `config:"vfs_http_user"`
+	VFSHTTPPass                string      `config:"vfs_http_pass"`
+	VFSHTTPAllowInsecureRemote bool        `config:"vfs_http_allow_insecure_remote"`
+	VFSHTTPUnixSocketMode      string      `config:"vfs_http_unix_socket_mode"`
+	VFSHTTPReadHeaderTimeout   fs.Duration `config:"vfs_http_read_header_timeout"`
+	VFSHTTPIdleTimeout         fs.Duration `config:"vfs_http_idle_timeout"`
+	VFSHTTPShutdownTimeout     fs.Duration `config:"vfs_http_shutdown_timeout"`
 }
 
 type (
@@ -220,7 +285,9 @@ type MountPoint struct {
 	MountFn         MountFn
 	UnmountFn       UnmountFn
 	ErrChan         <-chan error
+	VFSHTTP         *vfshttp.Server
 	vfsShutdownOnce sync.Once
+	vfsHTTPStopOnce sync.Once
 }
 
 // shutdownVFS shuts down the VFS instance exactly once
@@ -230,6 +297,58 @@ func (m *MountPoint) shutdownVFS() {
 			m.VFS.Shutdown()
 		}
 	})
+}
+
+// stopVFSHTTP stops the embedded VFS HTTP server exactly once
+func (m *MountPoint) stopVFSHTTP() {
+	m.vfsHTTPStopOnce.Do(func() {
+		if m.VFSHTTP != nil {
+			if err := m.VFSHTTP.Shutdown(); err != nil {
+				fs.Errorf(m.MountPoint, "Failed to shut down VFS HTTP server: %v", err)
+			}
+		}
+	})
+}
+
+// startVFSHTTP starts the embedded VFS HTTP server if configured
+func (m *MountPoint) startVFSHTTP() error {
+	mode, err := parseVFSHTTPUnixSocketMode(m.MountOpt.VFSHTTPUnixSocketMode)
+	if err != nil {
+		return err
+	}
+	s, err := vfshttp.Start(m.Ctx, m.VFS, vfshttp.Options{
+		Addr:                m.MountOpt.VFSHTTPAddr,
+		BaseURL:             m.MountOpt.VFSHTTPBaseURL,
+		Token:               m.MountOpt.VFSHTTPToken,
+		User:                m.MountOpt.VFSHTTPUser,
+		Pass:                m.MountOpt.VFSHTTPPass,
+		AllowInsecureRemote: m.MountOpt.VFSHTTPAllowInsecureRemote,
+		UnixSocketMode:      mode,
+		ReadHeaderTimeout:   time.Duration(m.MountOpt.VFSHTTPReadHeaderTimeout),
+		IdleTimeout:         time.Duration(m.MountOpt.VFSHTTPIdleTimeout),
+		ShutdownTimeout:     time.Duration(m.MountOpt.VFSHTTPShutdownTimeout),
+	})
+	if err != nil {
+		return fmt.Errorf("failed to start VFS HTTP server on %q: %w", m.MountOpt.VFSHTTPAddr, err)
+	}
+	m.VFSHTTP = s
+	fs.Logf(m.MountPoint, "VFS HTTP server listening on %s", s.URL())
+	return nil
+}
+
+func parseVFSHTTPUnixSocketMode(value string) (os.FileMode, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0660, nil
+	}
+	parsed, err := strconv.ParseUint(value, 8, 32)
+	if err != nil {
+		return 0, fmt.Errorf("invalid vfs_http_unix_socket_mode %q: %w", value, err)
+	}
+	if parsed == 0 || parsed > 0777 {
+		return 0, fmt.Errorf("invalid vfs_http_unix_socket_mode %q: must be between 0001 and 0777", value)
+	}
+	return os.FileMode(parsed), nil
 }
 
 // NewMountPoint makes a new mounting structure
@@ -409,6 +528,14 @@ func (m *MountPoint) Mount() (mountDaemon *os.Process, err error) {
 	if actualMountpoint != "" {
 		m.MountPoint = actualMountpoint
 	}
+	if m.MountOpt.VFSHTTPAddr != "" {
+		if err := m.startVFSHTTP(); err != nil {
+			if unmountErr := m.Unmount(); unmountErr != nil {
+				fs.Errorf(m.MountPoint, "Failed to unmount after VFS HTTP server start failure: %v", unmountErr)
+			}
+			return nil, err
+		}
+	}
 	m.MountedOn = time.Now()
 	return nil, nil
 }
@@ -419,6 +546,7 @@ func (m *MountPoint) Wait() error {
 	var finaliseOnce sync.Once
 	finalise := func() {
 		finaliseOnce.Do(func() {
+			m.stopVFSHTTP()
 			defer m.shutdownVFS()
 			// Unmount only if directory was mounted by rclone, e.g. don't unmount autofs hooks.
 			if err := CheckMountReady(m.MountPoint); err != nil {
@@ -447,6 +575,7 @@ func (m *MountPoint) Wait() error {
 
 // Unmount the specified mountpoint
 func (m *MountPoint) Unmount() (err error) {
+	m.stopVFSHTTP()
 	defer m.shutdownVFS()
 	if m.UnmountFn != nil {
 		return m.UnmountFn()
