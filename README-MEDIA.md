@@ -2,6 +2,10 @@
 
 基于上游 `rclone v1.76.1` 的最小侵入式 Fork，面向 Emby / MoviePilot 媒体栈场景，包含 3 个增强模块（P0 VFS 内嵌 HTTP、P1 Drive 原生多账号写入池、P2 Shared Drive 持久化目录缓存与增量回放）。
 
+- 发布分支：`media-v1.76.1`
+- 发布标签：`v1.76.1-media.2`（命名规则 `v1.76.1-media.N`）
+- `master` 分支仅镜像上游 rclone，不含本 Fork 改动
+
 ## 新增模块
 
 ### 1. 同进程共享 `*vfs.VFS` 内嵌只读 HTTP / UDS 服务（`cmd/mountlib/vfshttp`）
@@ -140,9 +144,11 @@ rclone rc --rc-addr 127.0.0.1:5572 drive/dircache/clear
 
 ### 编译带版本后缀的 Linux 二进制
 
+`fs.VersionTag` 为本分支的 `v1.76.1`，`VersionSuffix` 应与发布标签后缀一致，例如标签 `v1.76.1-media.2` 对应 `VersionSuffix=media.2`：
+
 ```bash
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build \
-  -ldflags "-s -w -X github.com/rclone/rclone/fs.VersionSuffix=media" \
+  -ldflags "-s -w -X github.com/rclone/rclone/fs.VersionSuffix=media.2" \
   -o rclone-media-linux-amd64 .
 ```
 
@@ -153,6 +159,12 @@ go test -race -count=1 ./fs ./vfs/... ./backend/combine/... ./cmd/mountlib/... .
 ```
 
 ### 同步上游新版（Rebase）
+
+`master` 分支仅镜像上游 rclone，`media-v1.76.1` 为当前发布线。首次使用需添加 `upstream` 远端：
+
+```sh
+git remote add upstream https://github.com/rclone/rclone.git
+```
 
 新增逻辑主要隔离在 `cmd/mountlib/vfshttp/` 与 `backend/drive/`，跨层微钩子仅涉及 `fs/`、`vfs/`、`backend/combine/`、`cmd/mountlib/` 数十行，升级上游版本时直接 rebase 即可：
 

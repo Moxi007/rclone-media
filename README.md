@@ -1,3 +1,10 @@
+<!-- markdownlint-disable-next-line first-line-heading -->
+> **rclone-media**：基于上游 rclone `v1.76.1` 的媒体栈定制 Fork，新增
+> VFS 内嵌只读 HTTP/UDS、Drive 原生多账号写入池与 Shared Drive
+> 持久化目录缓存。功能说明、配置示例与编译方式见
+> [README-MEDIA.md](README-MEDIA.md)。`master` 分支仅镜像上游 rclone，
+> 发布线为 `media-v1.76.1`，当前标签 `v1.76.1-media.2`。
+
 <!-- markdownlint-disable-next-line first-line-heading no-inline-html -->
 [<img src="https://rclone.org/img/logo_on_light__horizontal_color.svg" width="50%" alt="rclone logo">](https://rclone.org/#gh-light-mode-only)
 <!-- markdownlint-disable-next-line no-inline-html -->
