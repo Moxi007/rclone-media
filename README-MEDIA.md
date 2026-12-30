@@ -2,9 +2,9 @@
 
 基于上游 `rclone v1.76.1` 的最小侵入式 Fork，面向 Emby / MoviePilot 媒体栈场景，包含 3 个增强模块（P0 VFS 内嵌 HTTP、P1 Drive 原生多账号写入池、P2 Shared Drive 持久化目录缓存与增量回放）。
 
-- 发布分支：`media-v1.76.1`
+- 发布分支：`master`（唯一分支）
 - 发布标签：`v1.76.1-media.2`（命名规则 `v1.76.1-media.N`）
-- `master` 分支仅镜像上游 rclone，不含本 Fork 改动
+- 上游代码通过 `upstream` 远端获取，本仓库只保留 `master`
 
 ## 新增模块
 
@@ -160,16 +160,16 @@ go test -race -count=1 ./fs ./vfs/... ./backend/combine/... ./cmd/mountlib/... .
 
 ### 同步上游新版（Rebase）
 
-`master` 分支仅镜像上游 rclone，`media-v1.76.1` 为当前发布线。首次使用需添加 `upstream` 远端：
+本仓库只保留 `master` 作为发布分支，上游代码通过 `upstream` 远端获取。首次使用需添加 `upstream` 远端：
 
 ```sh
 git remote add upstream https://github.com/rclone/rclone.git
 ```
 
-新增逻辑主要隔离在 `cmd/mountlib/vfshttp/` 与 `backend/drive/`，跨层微钩子仅涉及 `fs/`、`vfs/`、`backend/combine/`、`cmd/mountlib/` 数十行，升级上游版本时直接 rebase 即可：
+新增逻辑主要隔离在 `cmd/mountlib/vfshttp/` 与 `backend/drive/`，跨层微钩子仅涉及 `fs/`、`vfs/`、`backend/combine/`、`cmd/mountlib/` 数十行，升级上游版本时直接以新 tag rebase `master`：
 
-```bash
+```sh
 git fetch upstream --tags
-git checkout -b media-v1.77.0 media-v1.76.1
-git rebase --onto v1.77.0 v1.76.1
+git rebase --onto v1.77.0 v1.76.1 master
+git push --force-with-lease origin master
 ```
