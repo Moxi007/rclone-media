@@ -4,6 +4,7 @@ package mountlib
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -304,7 +305,11 @@ func (m *MountPoint) stopVFSHTTP() {
 	m.vfsHTTPStopOnce.Do(func() {
 		if m.VFSHTTP != nil {
 			if err := m.VFSHTTP.Shutdown(); err != nil {
-				fs.Errorf(m.MountPoint, "Failed to shut down VFS HTTP server: %v", err)
+				if errors.Is(err, vfshttp.ErrForcedShutdown) {
+					fs.Logf(m.MountPoint, "VFS HTTP server stopped after forcing active streams closed")
+				} else {
+					fs.Errorf(m.MountPoint, "Failed to shut down VFS HTTP server: %v", err)
+				}
 			}
 		}
 	})

@@ -579,12 +579,17 @@ func TestSlowStreamForcedShutdown(t *testing.T) {
 		return s.Stats().ActiveStreams == 1
 	}, 2*time.Second, 10*time.Millisecond)
 
-	// Stop consuming so the server blocks writing the large body.
+	// Stop consuming so the stream is interrupted by Shutdown (either promptly
+	// via base context cancellation or via forced socket close if blocked in
+	// kernel TCP writes).
 	start := time.Now()
 	err = s.Shutdown()
 	elapsed := time.Since(start)
-	assert.Error(t, err, "graceful shutdown should report timeout")
-	assert.Less(t, elapsed, 2*time.Second, "Shutdown should force-close a slow stream promptly")
+	if err != nil {
+		assert.ErrorIs(t, err, ErrForcedShutdown)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+	}
+	assert.Less(t, elapsed, 2*time.Second, "Shutdown should stop a slow stream promptly")
 
 	snap := s.Stats()
 	assert.Zero(t, snap.ActiveStreams)
@@ -795,7 +800,7 @@ func TestBlockingReaderForcedShutdown(t *testing.T) {
 
 	s, err := Start(context.Background(), v, Options{
 		Addr:            "127.0.0.1:0",
-		ShutdownTimeout: 100 * time.Millisecond,
+		ShutdownTimeout: 2 * time.Second,
 	})
 	require.NoError(t, err)
 
@@ -822,8 +827,8 @@ func TestBlockingReaderForcedShutdown(t *testing.T) {
 	start := time.Now()
 	err = s.Shutdown()
 	elapsed := time.Since(start)
-	assert.Error(t, err)
-	assert.Less(t, elapsed, time.Second, "Shutdown must not stall waiting on a blocked underlying reader")
+	require.NoError(t, err)
+	assert.Less(t, elapsed, 500*time.Millisecond, "Shutdown must cancel active streams promptly without waiting for ShutdownTimeout")
 
 	snap := s.Stats()
 	assert.Zero(t, snap.ActiveRequests, "active requests must be zero after Shutdown")
@@ -883,7 +888,10 @@ func TestDirtyFileSlowClientForcedShutdown(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond)
 
 	err = s.Shutdown()
-	assert.Error(t, err)
+	if err != nil {
+		assert.ErrorIs(t, err, ErrForcedShutdown)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+	}
 	assert.Zero(t, s.Stats().ActiveStreams)
 	assert.Zero(t, s.Stats().ActiveRequests)
 
@@ -1190,4 +1198,51 @@ func TestCtxReadSeekerCloseBoundedWhileReadBlockedUncanceledCtx(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return reader.closed.Load()
 	}, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestForcedShutdownOnStalledTCPWrite(t *testing.T) {
+	v, dir := newTestVFS(t, nil)
+	big := bytes.Repeat([]byte("0123456789abcdef"), 4<<20) // 64 MiB exceeds loopback TCP buffers
+	writeLocalFile(t, dir, "stalled.bin", big)
+
+	s, err := Start(context.Background(), v, Options{
+		Addr:            "127.0.0.1:0",
+		ShutdownTimeout: 50 * time.Millisecond,
+	})
+	require.NoError(t, err)
+
+	conn, err := net.DialTimeout("tcp", s.Addr().String(), 2*time.Second)
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetReadBuffer(4096)
+	}
+
+	_, err = fmt.Fprintf(conn, "GET /stalled.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+	require.NoError(t, err)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+
+	// Wait until the server has pushed bytes into the TCP socket and stalled on
+	// the full kernel send/receive window because the client stopped reading.
+	require.Eventually(t, func() bool {
+		return s.Stats().ActiveStreams == 1 && s.Stats().TotalBytesServed >= 64<<10
+	}, 2*time.Second, 10*time.Millisecond)
+	var lastBytes int64
+	require.Eventually(t, func() bool {
+		cur := s.Stats().TotalBytesServed
+		stalled := cur > 0 && cur == lastBytes
+		lastBytes = cur
+		return stalled
+	}, 2*time.Second, 30*time.Millisecond)
+
+	start := time.Now()
+	err = s.Shutdown()
+	elapsed := time.Since(start)
+	require.ErrorIs(t, err, ErrForcedShutdown)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, elapsed, time.Second)
+	assert.Zero(t, s.Stats().ActiveStreams)
+	assert.Zero(t, s.Stats().ActiveRequests)
 }

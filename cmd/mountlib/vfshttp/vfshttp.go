@@ -35,6 +35,10 @@ const (
 	handlerDrainTimeout      = 2 * time.Second
 )
 
+// ErrForcedShutdown indicates that Shutdown had to force-close active
+// connections after ShutdownTimeout elapsed.
+var ErrForcedShutdown = errors.New("vfs http: forced active connections closed on shutdown")
+
 // Options configures the embedded VFS HTTP server.
 type Options struct {
 	Addr                string        // Listen address. Empty disables the server. Supports "127.0.0.1:8088", "http://...", "unix:///path.sock" or an absolute path.
@@ -485,6 +489,11 @@ func (s *Server) Stats() StatsSnapshot {
 
 // Shutdown stops the server, releases its VFS reference and cleans up the
 // Unix socket if one was created. It is safe to call more than once.
+//
+// In-flight request contexts are cancelled immediately so long media streams
+// unwind without waiting for ShutdownTimeout. If any connections remain
+// blocked (for example, stalled on TCP writes) after ShutdownTimeout, they are
+// force-closed and an error wrapping ErrForcedShutdown is returned.
 func (s *Server) Shutdown() error {
 	s.shutdownOnce.Do(func() {
 		s.closeMu.Lock()
@@ -493,13 +502,23 @@ func (s *Server) Shutdown() error {
 
 		unregisterServer(s)
 
+		interruptedStreams := s.activeStreams.Load()
+		if interruptedStreams > 0 {
+			fs.Logf(nil, "vfs http: shutting down %s, interrupting %d active stream(s)", s.addr, interruptedStreams)
+		}
+		// Cancel in-flight request contexts upfront so active streaming reads
+		// exit promptly rather than stalling until ShutdownTimeout expires.
+		s.baseCancel()
+
 		ctx, cancel := context.WithTimeout(context.Background(), s.opt.ShutdownTimeout)
 		err := s.httpServer.Shutdown(ctx)
 		cancel()
 		if err != nil {
-			// Interrupt in-flight streams: cancel the base context used by
-			// request contexts, then force-close connections.
-			s.baseCancel()
+			remaining := s.activeStreams.Load()
+			if errors.Is(err, context.DeadlineExceeded) {
+				fs.Logf(nil, "vfs http: forced close of %d remaining stream(s) on %s after %v", remaining, s.addr, s.opt.ShutdownTimeout)
+				err = fmt.Errorf("%w: %w", ErrForcedShutdown, err)
+			}
 			if closeErr := s.httpServer.Close(); closeErr != nil && !errors.Is(closeErr, http.ErrServerClosed) && !errors.Is(closeErr, net.ErrClosed) {
 				fs.Debugf(nil, "vfs http: forced close on %s: %v", s.addr, closeErr)
 			}
@@ -517,8 +536,6 @@ func (s *Server) Shutdown() error {
 		case <-time.After(handlerDrainTimeout):
 			fs.Logf(nil, "vfs http: timed out waiting for %d active request(s) on %s", s.activeRequests.Load(), s.addr)
 		}
-
-		s.baseCancel()
 
 		if s.unixPath != "" {
 			if rmErr := removeOwnedUnixSocket(s.unixPath, s.unixFileInfo); rmErr != nil {
@@ -638,7 +655,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodHead {
 		return
 	}
-	if _, err := io.Copy(w, reader); err != nil {
+	if _, err := io.Copy(w, reader); err != nil && r.Context().Err() == nil {
 		fs.Errorf(relPath, "vfs http: failed to stream file: %v", err)
 	}
 }

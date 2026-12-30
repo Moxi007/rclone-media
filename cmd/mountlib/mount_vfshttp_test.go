@@ -256,3 +256,43 @@ func TestMountVFSHTTPWaitStopsServer(t *testing.T) {
 	}
 	assert.Error(t, err, "HTTP server must be stopped when Wait returns")
 }
+
+func TestMountVFSHTTPUnmountInterruptsActiveStream(t *testing.T) {
+	f, dir := newTestLocalFs(t)
+	payload := make([]byte, 8<<20)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "video.mkv"), payload, 0666))
+
+	mountOpt := testVFSHTTPMountOptions("127.0.0.1:0")
+	mountOpt.VFSHTTPShutdownTimeout = fs.Duration(2 * time.Second)
+	vfsOpt := testVFSHTTPVFSOptions()
+
+	errChan := make(chan error)
+	mountFn := func(VFS *vfs.VFS, mountpoint string, opt *mountlib.Options) (<-chan error, func() error, string, error) {
+		return errChan, func() error { return nil }, mountpoint, nil
+	}
+
+	initialActive := vfs.ActiveCount()
+	mnt := mountlib.NewMountPoint(mountFn, t.TempDir(), f, &mountOpt, &vfsOpt)
+	_, err := mnt.Mount()
+	require.NoError(t, err)
+	require.NotNil(t, mnt.VFSHTTP)
+
+	// Open a streaming GET and read one byte so the stream stays active while
+	// Unmount triggers VFSHTTP.Shutdown.
+	resp, err := http.Get(mnt.VFSHTTP.URL() + "/video.mkv")
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	one := make([]byte, 1)
+	_, err = io.ReadFull(resp.Body, one)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		return mnt.VFSHTTP.Stats().ActiveStreams == 1
+	}, 2*time.Second, 10*time.Millisecond)
+
+	start := time.Now()
+	require.NoError(t, mnt.Unmount())
+	assert.Less(t, time.Since(start), 4*time.Second)
+	assert.Zero(t, mnt.VFSHTTP.Stats().ActiveStreams)
+	assert.Equal(t, initialActive, vfs.ActiveCount())
+}
