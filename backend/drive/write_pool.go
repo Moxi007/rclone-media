@@ -1154,7 +1154,9 @@ func (l *writeLease) complete(uploadedBytes int64, uploadErr error, aborted bool
 					target.lastError = m.lastError
 				}
 			}
-		case !aborted:
+		case !aborted && !errors.Is(uploadErr, context.Canceled):
+			// Caller-initiated cancellations (such as VFS aborting a temp file upload)
+			// are not member failures.
 			m.failureCount++
 			if target != m {
 				target.failureCount++
@@ -1201,12 +1203,16 @@ func (f *Fs) acquireWriteLease(ctx context.Context, size int64) (*writeTarget, *
 // completeWriteLease finalises an upload lease and converts quota trips into
 // retryable errors so the upper VFS/copy layer reopens the file and lets the
 // pool choose the next healthy member with a fresh reader.
-func (f *Fs) completeWriteLease(lease *writeLease, remote string, info *drive.File, size int64, err error) error {
+func (f *Fs) completeWriteLease(ctx context.Context, lease *writeLease, remote string, info *drive.File, size int64, err error) error {
 	if lease == nil {
 		return err
 	}
 	if err != nil {
 		tripped := lease.Tripped()
+		if !tripped && ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+			lease.Abort()
+			return err
+		}
 		lease.Complete(0, err)
 		if !tripped {
 			return err

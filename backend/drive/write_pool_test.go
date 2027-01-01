@@ -2408,3 +2408,128 @@ func TestWritePoolCountersPersistenceAndLegacyLedger(t *testing.T) {
 	assert.Equal(t, int64(2), st2.Members[1].FailureCount)
 	assert.Equal(t, int64(1), st2.Members[1].CooldownCount)
 }
+
+type cancelOnReadReader struct {
+	cancel context.CancelFunc
+	err    error
+}
+
+func (r *cancelOnReadReader) Read([]byte) (int, error) {
+	r.cancel()
+	return 0, r.err
+}
+
+func TestWritePoolContextCanceledDoesNotIncrementFailureCount(t *testing.T) {
+	api := newMockDriveAPI(t)
+	clock := newFakeClock()
+	opt := defaultTestPoolOptions("off")
+	opt.WritePoolRemotes = "m1,m2"
+	opt.WritePoolDailySoftLimit = fs.SizeSuffix(10_000)
+	f := newPoolTestFs(t, api, "gd", opt)
+	specs := map[string]*writePoolMemberSpec{
+		"m1": testMemberSpec(api, t, "m1", "fp-m1"),
+		"m2": testMemberSpec(api, t, "m2", "fp-m2"),
+	}
+	wp := newTestPool(t, api, clock, f, nil, specs)
+
+	// Direct and wrapped context.Canceled release reservations without bumping failureCount.
+	_, l1, err := wp.acquireWriteLease(context.Background(), 100)
+	require.NoError(t, err)
+	require.Equal(t, "m1", l1.member.name)
+	l1.Complete(0, context.Canceled)
+
+	_, l2, err := wp.acquireWriteLease(context.Background(), 100)
+	require.NoError(t, err)
+	require.Equal(t, "m1", l2.member.name)
+	l2.Complete(0, fmt.Errorf("upload interrupted: %w", context.Canceled))
+
+	st := wp.status()
+	m1 := findMemberStatus(t, st, "m1")
+	assert.Equal(t, 0, m1.InFlight)
+	assert.Equal(t, int64(0), m1.InFlightBytes)
+	assert.Equal(t, int64(0), m1.FailureCount)
+	assert.Equal(t, int64(0), m1.CooldownCount)
+	assert.Equal(t, "healthy", m1.State)
+
+	// End-to-end multipart upload canceled while in flight must not bump failureCount.
+	reqStarted := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	defer close(releaseHandler)
+	api.setHandler("m1", func(w http.ResponseWriter, r *http.Request) bool {
+		close(reqStarted)
+		select {
+		case <-r.Context().Done():
+		case <-releaseHandler:
+		}
+		return true
+	})
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, putErr := putTestData(cancelCtx, f, "temp.mp-tmp-1", bytes.Repeat([]byte("x"), 128))
+		errCh <- putErr
+	}()
+	<-reqStarted
+	cancel()
+	require.ErrorIs(t, <-errCh, context.Canceled)
+	api.setHandler("m1", nil)
+
+	m1 = findMemberStatus(t, wp.status(), "m1")
+	assert.Equal(t, 0, m1.InFlight)
+	assert.Equal(t, int64(0), m1.InFlightBytes)
+	assert.Equal(t, int64(0), m1.FailureCount)
+
+	// Resumable upload whose reader returns a non-context error after ctx is canceled
+	// must still be treated as caller cancellation rather than a member failure.
+	readerCtx, cancelReader := context.WithCancel(context.Background())
+	largeSize := int64(minChunkSize) + 512
+	_, err = f.PutUnchecked(
+		readerCtx,
+		&cancelOnReadReader{cancel: cancelReader, err: errors.New("file closed during rename")},
+		newTestObjectInfo(f, "large.mp-tmp-2", largeSize),
+	)
+	require.Error(t, err)
+	m1 = findMemberStatus(t, wp.status(), "m1")
+	assert.Equal(t, 0, m1.InFlight)
+	assert.Equal(t, int64(0), m1.InFlightBytes)
+	assert.Equal(t, int64(0), m1.FailureCount)
+
+	// DeadlineExceeded is a real timeout and still counts as a member failure.
+	_, l3, err := wp.acquireWriteLease(context.Background(), 50)
+	require.NoError(t, err)
+	l3.Complete(0, context.DeadlineExceeded)
+	assert.Equal(t, int64(1), findMemberStatus(t, wp.status(), l3.member.name).FailureCount)
+
+	// A confirmed quota trip still records failure and cooldown even if ctx is canceled afterwards.
+	_, tripLease, err := wp.acquireWriteLease(context.Background(), 64)
+	require.NoError(t, err)
+	tripLease.tripped.Store(true)
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	err = f.completeWriteLease(canceledCtx, tripLease, "quota.bin", nil, 64, errors.New("uploadLimitExceeded"))
+	require.Error(t, err)
+	mTrip := findMemberStatus(t, wp.status(), tripLease.member.name)
+	assert.Equal(t, "cooldown", mTrip.State)
+	assert.Equal(t, int64(1), mTrip.CooldownCount)
+	assert.Equal(t, int64(2), mTrip.FailureCount)
+
+	// Canceling a probe upload clears probeInFlight without bumping failureCount or clearing cooldown.
+	wp.mu.Lock()
+	for _, m := range wp.snapshot.Load().members {
+		if m.name == "m2" {
+			m.blockedAt = clock.Now()
+			m.cooldownUntil = clock.Now().Add(24 * time.Hour)
+		}
+	}
+	wp.mu.Unlock()
+	clock.Advance(31 * time.Minute)
+	_, probeLease, err := wp.acquireWriteLease(context.Background(), 64)
+	require.NoError(t, err)
+	require.True(t, probeLease.probe)
+	beforeFails := findMemberStatus(t, wp.status(), probeLease.member.name).FailureCount
+	probeLease.Complete(0, context.Canceled)
+	mProbe := findMemberStatus(t, wp.status(), probeLease.member.name)
+	assert.Equal(t, "cooldown", mProbe.State)
+	assert.Equal(t, beforeFails, mProbe.FailureCount)
+	assert.Equal(t, 0, mProbe.InFlight)
+}

@@ -2822,7 +2822,7 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 				Context(ctx).Do()
 			return retry(ctx, err)
 		})
-		err = f.completeWriteLease(lease, remote, info, size, err)
+		err = f.completeWriteLease(ctx, lease, remote, info, size, err)
 		if info != nil || err == nil {
 			f.invalidateDirStoreIDs(createInfo.Parents...)
 			if info != nil && len(info.Parents) > 0 {
@@ -2835,7 +2835,7 @@ func (f *Fs) PutUnchecked(ctx context.Context, in io.Reader, src fs.ObjectInfo, 
 	} else {
 		// Upload the file in chunks
 		info, err = f.uploadWithTarget(ctx, target, in, size, srcMimeType, "", remote, createInfo)
-		err = f.completeWriteLease(lease, remote, info, size, err)
+		err = f.completeWriteLease(ctx, lease, remote, info, size, err)
 		if info != nil || err == nil {
 			f.invalidateDirStoreIDs(createInfo.Parents...)
 			if info != nil && len(info.Parents) > 0 {
@@ -4869,7 +4869,7 @@ func (o *baseObject) updateWithLease(ctx context.Context, target *writeTarget, l
 				Context(ctx).Do()
 			return retry(ctx, err)
 		})
-		err = o.fs.completeWriteLease(lease, o.remote, info, size, err)
+		err = o.fs.completeWriteLease(ctx, lease, o.remote, info, size, err)
 		if info != nil || err == nil {
 			parents := o.fs.dirStoreParentsForObject(o)
 			if info != nil && len(info.Parents) > 0 {
@@ -4881,7 +4881,7 @@ func (o *baseObject) updateWithLease(ctx context.Context, target *writeTarget, l
 	}
 	// Upload the file in chunks
 	info, err = o.fs.uploadWithTarget(ctx, target, in, size, uploadMimeType, o.id, o.remote, updateInfo)
-	err = o.fs.completeWriteLease(lease, o.remote, info, size, err)
+	err = o.fs.completeWriteLease(ctx, lease, o.remote, info, size, err)
 	if info != nil || err == nil {
 		parents := o.fs.dirStoreParentsForObject(o)
 		if info != nil && len(info.Parents) > 0 {
